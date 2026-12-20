@@ -1,0 +1,16 @@
+*.sys
+*.cat
+*.cer
+*.pfx
+*.key
+*.obj
+*.lib
+*.dll
+*.exe
+*.bin
+*.log
+*.dmp
+build/
+out/
+__pycache__/
+.DS_Store

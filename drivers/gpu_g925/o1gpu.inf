@@ -1,0 +1,49 @@
+; Xiaomi Pad 7 Ultra (jinghu / XRING O1) ARM Immortalis-G925 MC16 (Mali CSF v13) Kernel Driver
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1gpu.cat
+DriverVer   = 12/20/2026,2.1.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Gpu.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1gpu.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1GpuModels,NTarm64
+
+[O1GpuModels.NTarm64]
+%O1Gpu.DeviceDesc% = O1Gpu_Install, ACPI\XRNG0925
+
+[O1Gpu_Install.NT]
+CopyFiles = O1Gpu.CopyFiles
+
+[O1Gpu.CopyFiles]
+o1gpu.sys,,,0x100
+
+[O1Gpu_Install.NT.Services]
+AddService = o1gpu, 0x00000002, O1Gpu.Service
+
+[O1Gpu.Service]
+DisplayName    = %O1Gpu.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+ServiceBinary  = %12%\o1gpu.sys
+LoadOrderGroup = Extended Base
+
+[Strings]
+ProviderName      = "XRING O1 WoA"
+MfgName           = "Xiaomi / ARM"
+DiskName          = "Xiaomi Pad 7 Ultra Immortalis-G925 Driver Disk"
+O1Gpu.DeviceDesc  = "ARM Immortalis-G925 MC16 GPU (XRING O1 Mali CSF v13)"
+O1Gpu.ServiceDesc = "XRING O1 Immortalis-G925 Mali CSF Kernel Driver"

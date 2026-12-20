@@ -1,0 +1,50 @@
+;
+; o1npu.inf - XRING O1 NPU / HPC / VDSP Windows 11 ARM64 WDM Driver
+;             Target: Xiaomi Pad 7 Ultra (jinghu)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ComputeAccelerator
+ClassGuid   = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Provider    = %ManufacturerName%
+CatalogFile = o1npu.cat
+DriverVer   = 12/20/2026,1.0.1.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+o1npu.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTarm64
+
+[Standard.NTarm64]
+%O1Npu.DeviceDesc% = o1npu_Device, ACPI\XRNG0400
+
+[o1npu_Device.NTarm64]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+o1npu.sys
+
+[o1npu_Device.NTarm64.Services]
+AddService = o1npu, 0x00000002, o1npu_Service_Inst
+
+[o1npu_Service_Inst]
+DisplayName    = %O1Npu.SVCDESC%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1npu.sys
+
+[Strings]
+ManufacturerName = "Xiaomi XRING O1 WoA"
+DiskName         = "XRING O1 NPU Installation Disk (jinghu)"
+O1Npu.DeviceDesc = "XRING O1 Neural Processing Unit (HPC/VDSP - jinghu)"
+O1Npu.SVCDESC    = "XRING O1 NPU Kernel Driver"

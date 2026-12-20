@@ -1,0 +1,54 @@
+;
+; o1rtctherm.inf - Xiaomi XRING O1 PMIC Hardware RTC Sync, SoC tsensor Thermal
+;                  & 4-Cluster CPU OPP / VoteMng Telemetry Driver
+;
+; Targets:
+;   - jinghu (Xiaomi Pad 7 Ultra, O80, ACPI\XRNG0C01)
+;   - dijun  (Xiaomi 15S Pro,     O2S, ACPI\XRNG0C01)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = o1rtctherm.cat
+DriverVer   = 12/20/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+o1rtctherm.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = XRING_O1,NTarm64
+
+[XRING_O1.NTarm64]
+%O1RtcTherm.DeviceDesc% = O1RtcTherm_Install, ACPI\XRNG0C01
+
+[O1RtcTherm_Install.NTarm64]
+CopyFiles = O1RtcTherm_CopyFiles
+
+[O1RtcTherm_CopyFiles]
+o1rtctherm.sys
+
+[O1RtcTherm_Install.NTarm64.Services]
+AddService = o1rtctherm, 0x00000002, O1RtcTherm_Service_Inst
+
+[O1RtcTherm_Service_Inst]
+DisplayName    = %O1RtcTherm.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\o1rtctherm.sys
+
+[Strings]
+ManufacturerName       = "Xiaomi XRING O1 WOA Project"
+DiskName               = "XRING O1 RTC & Thermal Driver Disk"
+O1RtcTherm.DeviceDesc  = "Xiaomi XRING O1 PMIC RTC & Thermal/OPP Controller"
+O1RtcTherm.ServiceDesc = "Xiaomi XRING O1 PMIC RTC & Thermal Telemetry Service"

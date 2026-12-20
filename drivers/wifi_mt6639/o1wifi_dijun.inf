@@ -1,0 +1,61 @@
+; Xiaomi 15S Pro (dijun / XRING O1) MediaTek MT6639 Wi-Fi 7 NDIS 6.30 Miniport
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1wifi.cat
+DriverVer   = 12/20/2026,1.0.0.23
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Wifi.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1wifi.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1WifiModels,NTarm64
+
+[O1WifiModels.NTarm64]
+%O1Wifi.DeviceDesc% = O1Wifi.ndi, ACPI\XRNG6639
+
+[O1Wifi.ndi]
+Characteristics    = 0x84 ; NCF_HAS_UI | NCF_PHYSICAL
+*IfType            = 6    ; IF_TYPE_ETHERNET_CSMACD
+*MediaType         = 0    ; NdisMedium802_3
+*PhysicalMediaType = 14   ; NdisPhysicalMedium802_3
+BusType            = 1
+AddReg             = O1Wifi.Reg
+CopyFiles          = O1Wifi.CopyFiles
+
+[O1Wifi.ndi.Services]
+AddService = o1wifi, 2, O1Wifi.Service
+
+[O1Wifi.Reg]
+HKR, ,               BusNumber,  0, "0"
+HKR, Ndi,            Service,    0, "o1wifi"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+[O1Wifi.CopyFiles]
+o1wifi.sys,,,0x100
+
+[O1Wifi.Service]
+DisplayName    = %O1Wifi.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1wifi.sys
+LoadOrderGroup = NDIS
+
+[Strings]
+ProviderName       = "XRING O1 WoA"
+MfgName            = "Xiaomi / MediaTek"
+DiskName           = "Xiaomi 15S Pro MT6639 Wi-Fi Driver Disk"
+O1Wifi.DeviceDesc  = "Xiaomi 15S Pro MediaTek MT6639 Wi-Fi 7 Adapter"
+O1Wifi.ServiceDesc = "XRING O1 MediaTek MT6639 Wi-Fi 7 NDIS Miniport"

@@ -1,0 +1,64 @@
+; Xiaomi 15S Pro (dijun / XRING O1) Synaptics S3910 SPI9 Touch Screen HID Minidriver
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = o1touch.cat
+DriverVer   = 12/18/2026,1.0.0.2
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Touch.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1touch.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1TouchModels,NTarm64
+
+[O1TouchModels.NTarm64]
+%O1Touch.DeviceDesc% = O1Touch_Install, ACPI\XRNG3910
+
+[O1Touch_Install.NT]
+CopyFiles = O1Touch.CopyFiles
+
+[O1Touch.CopyFiles]
+o1touch.sys,,,0x100
+
+[O1Touch_Install.NT.HW]
+AddReg = O1Touch.HW.AddReg
+
+[O1Touch.HW.AddReg]
+HKR,,"LegacyTouchScaling",0x00010001,0
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+
+[O1Touch_Install.NT.Services]
+AddService = o1touch, 0x00000002, O1Touch.Service
+
+[O1Touch.Service]
+DisplayName    = %O1Touch.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1touch.sys
+LoadOrderGroup = Extended Base
+AddReg         = O1Touch.Service.AddReg
+
+[O1Touch.Service.AddReg]
+HKR,"Parameters","Rotation",0x00010001,0
+HKR,"Parameters","SwapXY",0x00010001,0
+HKR,"Parameters","InvertX",0x00010001,0
+HKR,"Parameters","InvertY",0x00010001,0
+HKR,"Parameters","EdgeGripFilter",0x00010001,0
+
+[Strings]
+ProviderName        = "XRING O1 WoA"
+MfgName             = "Xiaomi / Synaptics"
+DiskName            = "Xiaomi 15S Pro Touch Driver Disk"
+O1Touch.DeviceDesc  = "Xiaomi 15S Pro Synaptics S3910 Touch Screen"
+O1Touch.ServiceDesc = "XRING O1 Synaptics S3910 SPI9 HID Minidriver"
