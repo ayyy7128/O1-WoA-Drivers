@@ -1,0 +1,58 @@
+; Xiaomi Pad 7 Ultra (jinghu / XRING O1) Full WDDM 2.5+ Display+Render Driver (Native HDR10 + 120Hz)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1disp.cat
+DriverVer   = 12/20/2026,2.5.0.3
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Disp.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1disp.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1DispModels,NTarm64
+
+[O1DispModels.NTarm64]
+%O1Disp.DeviceDesc% = O1Disp_Install, ACPI\XRNGD001
+
+[O1Disp_Install.NT]
+FeatureScore = D1
+CopyFiles    = O1Disp.CopyFiles
+AddReg       = O1Disp_SoftwareDeviceSettings
+
+[O1Disp_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, d3d10warp
+HKR,, UserModeDriverName,      %REG_MULTI_SZ%, d3d10warp.dll, d3d10warp.dll, d3d10warp.dll, d3d10warp.dll
+HKR,, VgaCompatible,           %REG_DWORD%,    0
+
+[O1Disp.CopyFiles]
+o1disp.sys,,,0x100
+
+[O1Disp_Install.NT.Services]
+AddService = o1disp, 0x00000002, O1Disp.Service
+
+[O1Disp.Service]
+DisplayName    = %O1Disp.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+ServiceBinary  = %12%\o1disp.sys
+LoadOrderGroup = Video
+
+[Strings]
+REG_MULTI_SZ       = 0x00010000
+REG_DWORD          = 0x00010001
+ProviderName       = "XRING O1 WoA"
+MfgName            = "Xiaomi / XRING"
+DiskName           = "Xiaomi Pad 7 Ultra Display Driver Disk"
+O1Disp.DeviceDesc  = "Xiaomi Pad 7 Ultra XRING O1 WDDM 2.5 HDR10 Display"
+O1Disp.ServiceDesc = "XRING O1 DPU/DSI2 120Hz Full WDDM 2.5 Display Driver"

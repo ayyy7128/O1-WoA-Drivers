@@ -1,4 +1,4 @@
-# O1-WoA-Drivers (Windows on ARM64 Drivers for Xiaomi XRING O1)
+# O1-WoA-Drivers (Windows on ARM64 Drivers & Guides for Xiaomi XRING O1)
 
 本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如 WDDM 2.5 Full Render、DP Alt-Mode、蓝牙、电池、音频、手写笔、磁吸键盘、霍尔传感器等）暂不合入主分支，待单模块实机验收后再逐步合入。
 
@@ -11,7 +11,7 @@
 | **UFS 存储与写保护防火墙** | `drivers/ufs_patcher/` (`storufs v37k` 补丁脚本) | `QCOM24A5` | ✅ 已实机验证 | ✅ 已实机验证 | 基于用户自备原版 `storufs.sys` 生成：修复 32-bit DMA / HS-G5 保活，并内置 **LUN2 LBA 白名单写防火墙**（拦截一切越界写，保护 GPT 与 Android 分区） |
 | **DPU 看门狗喂狗 & 服务注册** | `drivers/dpu_watchdog/` (`o1dpu`) | Boot-start | ✅ 已实机验证 | ✅ 已实机验证 | 稳定喂狗防止重启；开机幂等注册 `O1DrvSvc` 自动安装服务 |
 | **多点触控屏 (120Hz)** | `drivers/touch/goodix_7997f_jinghu/` (`o1touch v1.0.0.8`)<br>`drivers/touch/synaptics_s3910_dijun/` (`o1touch v1.0.0.2`) | `XRNG9916` (`jinghu`)<br>`XRNG3910` (`dijun`) | ✅ 120Hz 流畅可用 | ✅ 可用 | `jinghu` 为 Goodix 7997F 纯 THP 15.36MHz SPI9 驱动；`dijun` 为 Synaptics S3910 TCM v1 SPI9 驱动，支持注册表配置旋转/镜像 |
-| **内屏高刷与硬件调光** | `drivers/display_kmdod/` (`o1disp v1.0.0.8`) | `XRNGD001` | ✅ 已实机验证 | ⏳ 待单测 | WDDM 2.3 KMDOD：支持 120/90/60Hz 刷新率切换与 `BRIGHTNESS_V3` Nits 硬件调光；暂不支持硬件 3D 加速与 HDR10 |
+| **内屏高刷与硬件调光 (WDDM 2.5)** | `drivers/display_wddm25/` (`o1disp_wddm25 v2.5.0.3`)<br>`drivers/display_kmdod/` (`o1disp v1.0.0.8`) | `XRNGD001` | ✅ 高刷与亮度已实机验证 | ⏳ 待单测 | `o1disp_wddm25`（Full WDDM 2.5 Display+Render）：实机验证通过 120/90/60Hz 高刷切换与 14-bit DBV `BRIGHTNESS_V3` 硬件亮度调节（2..800 Nits），同时保留 `o1disp` 轻量 KMDOD 备选 |
 | **MT6639 Wi-Fi 7** | `drivers/wifi_mt6639/` (`o1wifi v1.0.0.22/23` + `o1wifictl`) | `XRNG6639` | ⚠️ 可联网（吞吐待优化） | ⚠️ 可联网（吞吐待优化） | NDIS 6.30 以太网仿真 Miniport + 配套中文 GUI/CLI `WiFi连接器.exe`；当前可扫描并连接 2.4G/5G 热点上网，**已知问题：吞吐偏低、尚未接入 Windows 原生 WDI Wi-Fi UI** |
 | **GPU (Immortalis-G925 MC16)** | `drivers/gpu_g925/` (`o1gpu v2.1.0.1` + `o1gpuctl`) | `XRNG0925` | ⚠️ 基础 Bringup 已通（无 3D UMD） | ⏳ 待单测 | 设备管理器归类“显示适配器”，Mali CSF v13 固件加载、供电与硬件自检 8/8 PASS；**已知限制：仅内核态 KMD 基础初始化，无 Vulkan/D3D12 用户态驱动，任务管理器性能页暂不显示** |
 | **NPU (XRING HPC/VDSP)** | `drivers/npu_hpc/` (`o1npu v1.0.1.1` + `o1npuctl`) | `XRNG0400` | ⚠️ 安全遥测已通（无算力栈） | ⏳ 待单测 | 设备管理器归类“神经处理器 (`ComputeAccelerator`)”，Stage 1..3 只读遥测 0-SEA 稳定启动；**已知限制：暂未实现 MCDM/推理执行栈** |
@@ -21,7 +21,6 @@
 ## 暂未合入（开发中 / 半成品）模块清单
 
 以下模块虽有离线原型代码，但尚未在实机完成完整功能闭环，暂不随本仓库主分支发布：
-- Full WDDM 2.5 Display+Render / HDR10（`o1disp_wddm25`）
 - 原生 Windows WDI Wi-Fi 桥接（`o1wifi_wdi`）
 - USB-C DisplayPort Alt-Mode 外接屏（`o1dp`）
 - 电池电量计与快充管理（`o1batt`）、MT6639 蓝牙（`o1bt`）、音频链路（`o1audio`）
@@ -34,10 +33,18 @@
 - WSL2 GCC（用于各驱动自带的宿主机单元测试）
 - 用户需在本机创建自签测试证书，并按构建脚本提示替换证书指纹与参考导出库路径（Windows 11 ARM64 `ntoskrnl.exe` / `ndis.sys`）
 
+## 安装指南与 GPT 安全工具（原 `O1-WoA-Guides` 已合并）
+
+- `docs/GPT_AND_WINPE_SAFETY.md`：玄戒 O1 4-LUN GPT 双重校验与 WinPE 分区安全须知
+- `docs/INSTALL_GUIDE.md`：Windows 11 ARM64 双系统安装指南
+- `scripts/o1_gpt_partitioner.py`：离线 GPT 分区修改与双重校验生成工具
+- `scripts/o1_gpt_guard.py`：4-LUN GPT 完整性校验脚本
+- `scripts/backup_4lun_gpt.py`：4-LUN GPT 备份脚本
+- `scripts/switch_slot.ps1`：A/B 槽位切换辅助脚本
+
 ## 关联仓库
 
 - UEFI 固件源码：[ayyy7128/Mu-XringO1](https://github.com/ayyy7128/Mu-XringO1)
-- GPT 防砖护栏与安装指南：[ayyy7128/O1-WoA-Guides](https://github.com/ayyy7128/O1-WoA-Guides)
 
 ## 安全与免责声明
 
