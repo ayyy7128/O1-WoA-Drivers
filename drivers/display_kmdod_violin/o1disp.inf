@@ -1,0 +1,50 @@
+; Xiaomi Pad 7S Pro (violin / O81A / XRING O1) Native 120Hz LCD Display-Only Driver (WDDM KMDOD)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1disp.cat
+DriverVer   = 12/23/2026,1.0.0.10
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Disp.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1disp.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1DispModels,NTarm64
+
+[O1DispModels.NTarm64]
+%O1Disp.DeviceDesc% = O1Disp_Install, ACPI\XRNGD001
+
+[O1Disp_Install.NT]
+FeatureScore = F8
+CopyFiles    = O1Disp.CopyFiles
+
+[O1Disp.CopyFiles]
+o1disp.sys,,,0x100
+
+[O1Disp_Install.NT.Services]
+AddService = o1disp, 0x00000002, O1Disp.Service
+
+[O1Disp.Service]
+DisplayName    = %O1Disp.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+ServiceBinary  = %12%\o1disp.sys
+LoadOrderGroup = Video
+
+[Strings]
+ProviderName       = "XRING O1 WoA"
+MfgName            = "Xiaomi / XRING"
+DiskName           = "Xiaomi Pad 7S Pro Display Driver Disk"
+O1Disp.DeviceDesc  = "Xiaomi Pad 7S Pro XRING O1 120Hz LCD Display"
+O1Disp.ServiceDesc = "XRING O1 DPU/KTZ8866A LCD WDDM Display-Only Driver"

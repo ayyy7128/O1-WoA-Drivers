@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Host-test, cross-compile (WSL Ubuntu-24.04 clang), verify 0 SIMD & imports, and sign o1disp.sys."""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+OUT = HERE / "out"
+SIGNER_DIR = REPO_ROOT / "tools"
+THUMBPRINT = os.environ.get("O1_THUMBPRINT", "")
+
+
+def to_wsl(p: Path) -> str:
+    s = str(p.resolve()).replace("\\", "/")
+    if len(s) >= 2 and s[1] == ":":
+        return f"/mnt/{s[0].lower()}{s[2:]}"
+    return s
+
+OUT.mkdir(parents=True, exist_ok=True)
+
+NTOS_DEF = """LIBRARY ntoskrnl.exe
+EXPORTS
+ExAllocatePool2
+ExAllocateTimer
+ExDeleteTimer
+ExFreePoolWithTag
+ExSetTimer
+IoBuildDeviceIoControlRequest
+IoGetDeviceObjectPointer
+IofCallDriver
+KeCancelTimer
+KeDelayExecutionThread
+KeInitializeDpc
+KeInitializeEvent
+KeInitializeTimer
+KeQueryPerformanceCounter
+KeSetEvent
+KeSetTimerEx
+KeStallExecutionProcessor
+KeWaitForSingleObject
+MmMapIoSpace
+MmUnmapIoSpace
+ObDereferenceObject
+RtlInitUnicodeString
+ZwClose
+ZwCreateFile
+ZwLoadDriver
+ZwWriteFile
+"""
+
+
+def wsl(cmd: str) -> str:
+    p = subprocess.run(
+        ["wsl", "-d", "Ubuntu-24.04", "-e", "bash", "-lc", cmd],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if p.returncode != 0:
+        print("WSL FAILED:", cmd)
+        if p.stdout:
+            print(p.stdout)
+        if p.stderr:
+            print(p.stderr)
+        sys.exit(p.returncode)
+    return p.stdout
+
+
+def main() -> None:
+    here_wsl = to_wsl(HERE)
+    out_wsl = to_wsl(OUT)
+    # 1. Host unit tests (WSL gcc)
+    out_test = wsl(
+        f"gcc -O2 -Wall -Wextra -Werror -I'{here_wsl}' "
+        f"'{here_wsl}/test_disp_host.c' -o /tmp/o1disp_host_test "
+        "&& /tmp/o1disp_host_test"
+    )
+    print(out_test.strip())
+
+    # 2. Cross-compile freestanding ARM64 o1disp.sys in WSL
+    build_sh = f"""
+set -euo pipefail
+BLD=/tmp/o1disp_bld
+rm -rf "$BLD" && mkdir -p "$BLD"
+cat > "$BLD/ntoskrnl.def" <<'EOF'
+{NTOS_DEF}EOF
+lld-link /dll /noentry /machine:arm64 /def:"$BLD/ntoskrnl.def" /out:"$BLD/ntos_d.dll" /implib:"$BLD/ntoskrnl.lib"
+clang --target=aarch64-pc-windows-msvc -O2 -ffreestanding -mgeneral-regs-only \\
+      -fno-stack-protector -fno-stack-check -fno-builtin -Wall -Wextra -Werror \\
+      -c '{here_wsl}/o1disp.c' -o "$BLD/o1disp.obj"
+lld-link /dll /driver /nodefaultlib /subsystem:native /entry:DriverEntry /machine:arm64 /base:0x140000000 \\
+         /out:'{out_wsl}/o1disp.sys' \\
+         "$BLD/o1disp.obj" "$BLD/ntoskrnl.lib"
+"""
+    wsl(build_sh)
+
+    # 3. Verify imports + zero SIMD/FP instructions
+    imp_out = wsl(f"llvm-readobj --coff-imports '{out_wsl}/o1disp.sys'")
+    dlls = sorted(set(re.findall(r"Name:\s+(\S+)", imp_out)))
+    print(f"[PASS] o1disp.sys imported DLLs: {dlls}")
+    assert {d.lower() for d in dlls} == {"ntoskrnl.exe"}, f"Unexpected DLLs: {dlls}"
+
+    dis = wsl(f"llvm-objdump -d '{out_wsl}/o1disp.sys'")
+    simd_re = re.compile(r"\b([vqsdh]\d+|fmov|fadd|fmul|movi|ld1|st1)\b")
+    bad = []
+    for line in dis.splitlines():
+        if "\t" not in line:
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        if simd_re.search(parts[1] + " " + parts[2]):
+            bad.append(line.strip())
+    if bad:
+        print(f"ERROR: Found {len(bad)} SIMD/FP instructions in o1disp.sys:", bad[:5])
+        sys.exit(1)
+    print("[PASS] Zero SIMD/FP instructions verified in o1disp.sys")
+
+    # 4. Copy INF and sign o1disp.sys + o1disp.cat
+    out_sys = OUT / "o1disp.sys"
+    out_inf = OUT / "o1disp.inf"
+    out_cat = OUT / "o1disp.cat"
+    out_inf.write_bytes((HERE / "o1disp.inf").read_bytes())
+
+    if THUMBPRINT:
+        sys.path.insert(0, str(SIGNER_DIR))
+        import o1_cat_signer as signer
+        signer.O1_THUMBPRINT = THUMBPRINT
+        signer.sign_authenticode_sha256(out_sys)
+        cat_info = signer.build_and_sign_cat(out_cat, [out_inf, out_sys])
+        print(f"[OK] {out_sys} ({out_sys.stat().st_size} B) sha256={hashlib.sha256(out_sys.read_bytes()).hexdigest()}")
+        print(f"[OK] {out_cat} ({cat_info['size']} B) sha256={cat_info['sha256']} members={list(cat_info['member_hashes'].keys())}")
+    else:
+        print(f"[OK] {out_sys} ({out_sys.stat().st_size} B) sha256={hashlib.sha256(out_sys.read_bytes()).hexdigest()} (unsigned; set O1_THUMBPRINT to sign)")
+
+
+if __name__ == "__main__":
+    main()

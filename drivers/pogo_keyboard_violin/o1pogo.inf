@@ -1,0 +1,57 @@
+; Xiaomi Pad 7S Pro (violin / O81A / XRING O1) Nanosic WN8030 I2C10 Magnetic POGO Keyboard & Touchpad HID Minidriver
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = o1pogo.cat
+DriverVer   = 12/23/2026,1.0.0.8
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Pogo.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1pogo.sys = 1,,
+o1pogo_fw.bin = 1,,
+
+[Manufacturer]
+%MfgName% = O1PogoModels,NTarm64
+
+[O1PogoModels.NTarm64]
+%O1Pogo.DeviceDesc% = O1Pogo_Install, ACPI\XRNG8030
+
+[O1Pogo_Install.NT]
+CopyFiles = O1Pogo.CopyFiles
+
+[O1Pogo.CopyFiles]
+o1pogo.sys,,,0x100
+o1pogo_fw.bin,,,0x100
+
+[O1Pogo_Install.NT.HW]
+AddReg = O1Pogo.HW.AddReg
+
+[O1Pogo.HW.AddReg]
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+
+[O1Pogo_Install.NT.Services]
+AddService = o1pogo, 0x00000002, O1Pogo.Service
+
+[O1Pogo.Service]
+DisplayName    = %O1Pogo.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1pogo.sys
+LoadOrderGroup = Extended Base
+
+[Strings]
+ProviderName       = "XRING O1 WoA"
+MfgName            = "Xiaomi / Nanosic"
+DiskName           = "Xiaomi Pad 7S Pro POGO Keyboard Driver Disk"
+O1Pogo.DeviceDesc  = "Xiaomi Pad 7S Pro Magnetic POGO Keyboard & Touchpad"
+O1Pogo.ServiceDesc = "XRING O1 Nanosic WN8030 POGO HID Minidriver"
