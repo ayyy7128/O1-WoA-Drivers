@@ -12,8 +12,12 @@
 | **DPU 看门狗喂狗 & 服务注册** | `drivers/dpu_watchdog/` (`o1dpu`) | Boot-start | ✅ 已实机验证 | ✅ 已实机验证 | 稳定喂狗防止重启；开机幂等注册 `O1DrvSvc` 自动安装服务 |
 | **多点触控屏 (120Hz)** | `drivers/touch/goodix_7997f_jinghu/` (`o1touch v1.0.0.8`)<br>`drivers/touch/synaptics_s3910_dijun/` (`o1touch v1.0.0.2`) | `XRNG9916` (`jinghu`)<br>`XRNG3910` (`dijun`) | ✅ 120Hz 流畅可用 | ✅ 可用 | `jinghu` 为 Goodix 7997F 纯 THP 15.36MHz SPI9 驱动；`dijun` 为 Synaptics S3910 TCM v1 SPI9 驱动，支持注册表配置旋转/镜像 |
 | **内屏高刷与硬件调光 (WDDM 2.5)** | `drivers/display_wddm25/` (`o1disp_wddm25 v2.5.0.3`)<br>`drivers/display_kmdod/` (`o1disp v1.0.0.8`) | `XRNGD001` | ✅ 高刷与亮度已实机验证 | ⏳ 待单测 | `o1disp_wddm25`（Full WDDM 2.5 Display+Render）：实机验证通过 120/90/60Hz 高刷切换与 14-bit DBV `BRIGHTNESS_V3` 硬件亮度调节（2..800 Nits），同时保留 `o1disp` 轻量 KMDOD 备选 |
-| **MT6639 Wi-Fi 7** | `drivers/wifi_mt6639/` (`o1wifi v1.0.0.22/23` + `o1wifictl`) | `XRNG6639` | ⚠️ 可联网（吞吐待优化） | ⚠️ 可联网（吞吐待优化） | NDIS 6.30 以太网仿真 Miniport + 配套中文 GUI/CLI `WiFi连接器.exe`；当前可扫描并连接 2.4G/5G 热点上网，**已知问题：吞吐偏低、尚未接入 Windows 原生 WDI Wi-Fi UI** |
-| **GPU (Immortalis-G925 MC16)** | `drivers/gpu_g925/` (`o1gpu v2.1.0.1` + `o1gpuctl`) | `XRNG0925` | ⚠️ 基础 Bringup 已通（无 3D UMD） | ⏳ 待单测 | 设备管理器归类“显示适配器”，Mali CSF v13 固件加载、供电与硬件自检 8/8 PASS；**已知限制：仅内核态 KMD 基础初始化，无 Vulkan/D3D12 用户态驱动，任务管理器性能页暂不显示** |
+| **MT6639 Wi-Fi 7（原生 WDI）** | `drivers/wifi_mt6639_wdi/` (`o1wifi v1.0.2.2`)<br>`drivers/wifi_mt6639/` (NDIS 6.30 参考基线) | `XRNG6639` | ✅ 原生 WDI 实机压测通过 | ⏳ 待单测 | 接入 Windows 11 原生 WDI 1.1.12 Wi-Fi 栈（系统任务栏直接搜网/连接）；`jinghu` 实机 64 线程 9m52s 压测传输 **13.00 GB**、峰值 **399.06 Mbps**、均速 **191.44 Mbps**，0 断线 0 蓝屏 |
+| **GPU (Immortalis-G925 MC16)** | `drivers/gpu_g925/` (`o1gpu_wddm v3.1.2.0` + `panvk_win32/` + `build_mesa_panvk_zink_multiarch.py`) | `XRNG0925` | ✅ WDDM 2.5 + Vulkan 1.4 + OpenGL 实机通过 | ⏳ 待单测 | WDDM 2.5 Render-Only KMD（GpuMmu `0x8078` + 3D/Copy/Compute 三引擎节点 + 任务管理器实时负载曲线 + TDR `0x119` 免疫）；桥接上游 **Mesa 26.3.2 PanVK v13（Vulkan 1.4.363）+ Zink OpenGL**（ARM64/x64/x86 全架构），实机 3D 三角形像素级完整、64-step 3D Raymarched 甜甜圈实测 **104.2 FPS** |
+| **电池与快充管理** | `drivers/battery/` (`o1batt v1.0.0.6` + `o1battctl`) | `XRNG2756` | ✅ 实机通过 | ⏳ 待单测 | `bq27z561` + `SC6601A` 电量百分比、充放电热插拔切换灵敏无蓝屏，与 `o1dp` 共享 `\BaseNamedObjects\O1I2c6Sync` 互斥锁 |
+| **USB-C DP Alt-Mode** | `drivers/dp_altmode/` (`o1dp v1.0.0.2` + `o1dpctl`) | — | ✅ I2C6 共存实机无冲突 | ⏳ 待单测 | SC6601A PD / HL5281 / PS5169 / ComboPHY TCA 完整链路，接入 `\BaseNamedObjects\O1I2c6Sync` 与 `o1batt` 零竞态 |
+| **实体按键 (音量 +/- / 电源)** | `drivers/buttons/` (`o1btn v1.0.0.1` + `o1btnctl`) | `XRNG0B01` | ✅ 实机通过 | ⏳ 待单测 | SPMI CH1 只读采集（带 `\BaseNamedObjects\O1SpmiFfaSync` 锁）+ HID Consumer Control，音量 OSD 正常且与触控/Wi-Fi/电池零冲突 |
+| **音频链路 (Stage-1 安全探测)** | `drivers/audio/` (`o1audio v1.0.0.2` + `o1audioctl`) | `XRNG0A01` | ⚠️ Stage-1 安全框架已通（待发声） | ⏳ 待单测 | 6 道 SmartPA 防烧铁律（8 颗功放上电即硬件静音断电、高音 `CS35L45` 锁死静音、DC 拦截/限幅），已加固跳过未上电 ASP/I2C13 零蓝屏；**下一阶段推进复位/供电上电与原生 WaveRT (`portcls.sys`) 发声** |
 | **NPU (XRING HPC/VDSP)** | `drivers/npu_hpc/` (`o1npu v1.0.1.1` + `o1npuctl`) | `XRNG0400` | ⚠️ 安全遥测已通（无算力栈） | ⏳ 待单测 | 设备管理器归类“神经处理器 (`ComputeAccelerator`)”，Stage 1..3 只读遥测 0-SEA 稳定启动；**已知限制：暂未实现 MCDM/推理执行栈** |
 | **PMIC RTC & 温控遥测** | `drivers/rtc_thermal/` (`o1rtctherm` + `o1rtcthermctl`) | `XRNG0C01` | ⏳ 待单测 | ✅ 已实机验证 | `dijun` 实机稳定采集温度与 CPU 频率（`36~42°C`）无崩溃，已加固 SPMI 互斥锁 |
 | **自动安装服务与签名工具** | `tools/` (`o1drvsvc.c`, `o1_cat_signer.py`) | — | ✅ 已实机验证 | ✅ 已实机验证 | 纯 Python 生成并签名 `.cat` 目录文件；SYSTEM 服务自动导入证书并 `pnputil` 安装驱动 |
@@ -21,10 +25,9 @@
 ## 暂未合入（开发中 / 半成品）模块清单
 
 以下模块虽有离线原型代码，但尚未在实机完成完整功能闭环，暂不随本仓库主分支发布：
-- 原生 Windows WDI Wi-Fi 桥接（`o1wifi_wdi`）
-- USB-C DisplayPort Alt-Mode 外接屏（`o1dp`）
-- 电池电量计与快充管理（`o1batt`）、MT6639 蓝牙（`o1bt`）、音频链路（`o1audio`）
-- 实体按键（`o1btn`）、霍尔传感器（`o1hall`）、Pad 触控笔（`o1pen`）、磁吸键盘（`o1pogo`）
+- MT6639 蓝牙（`o1bt`）
+- 霍尔传感器（`o1hall`）、Pad 触控笔（`o1pen`）、磁吸键盘（`o1pogo`）
+- 音频 Stage-2 原生 WaveRT (`portcls.sys`) 发声与 ASP/ADSP 上电链路
 
 ## 编译环境要求
 

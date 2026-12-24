@@ -1,0 +1,50 @@
+; XRING O1 Dual-Device Complete Audio Pipeline Driver (SmartPA CS35L43/45, CS47L92, HL5281/FSA4480, AUDIF)
+; Targets: Xiaomi Pad 7 Ultra (jinghu) & Xiaomi 15S Pro (dijun)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1audio.cat
+DriverVer   = 12/24/2026,1.0.0.2
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Audio.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1audio.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1AudioModels,NTarm64
+
+[O1AudioModels.NTarm64]
+%O1Audio.DeviceDesc% = O1Audio_Install, ACPI\XRNG0A01
+
+[O1Audio_Install.NT]
+CopyFiles = O1Audio.CopyFiles
+
+[O1Audio.CopyFiles]
+o1audio.sys,,,0x100
+
+[O1Audio_Install.NT.Services]
+AddService = o1audio, 0x00000002, O1Audio.Service
+
+[O1Audio.Service]
+DisplayName    = %O1Audio.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1audio.sys
+LoadOrderGroup = Extended Base
+
+[Strings]
+ProviderName        = "XRING O1 WoA"
+MfgName             = "Xiaomi / Cirrus Logic / XRING O1"
+DiskName            = "XRING O1 Audio Pipeline Driver Disk"
+O1Audio.DeviceDesc  = "XRING O1 Audio Subsystem (SmartPA + CS47L92 + HL5281)"
+O1Audio.ServiceDesc = "XRING O1 Safe-Clamped Audio Pipeline WDM Driver"

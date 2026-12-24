@@ -724,8 +724,21 @@ typedef struct _O1G_CSG_BIND {
     O1G_GROUP *group;
 } O1G_CSG_BIND;
 
+#define O1G_DEV_MAGIC_FDO 0x4F314644U /* 'O1FD' */
+#define O1G_DEV_MAGIC_CDO 0x4F314344U /* 'O1CD' */
+
+struct _O1GPU_EXT;
+typedef struct _O1G_CDO_EXT {
+    uint32_t           devMagic;
+    uint32_t           pad0;
+    struct _O1GPU_EXT *ext;
+} O1G_CDO_EXT;
+
 typedef struct _O1GPU_EXT {
+    uint32_t       devMagic;
+    uint32_t       devMagicPad;
     DEVICE_OBJECT *Fdo;
+    DEVICE_OBJECT *Cdo;
     DEVICE_OBJECT *LowerDevice;
     volatile LONG  StopFlag;
     PVOID          WorkerThreadObj;
@@ -769,6 +782,7 @@ typedef struct _O1GPU_EXT {
     uint64_t               totalSubmissions;
     uint64_t               totalCompletions;
     uint64_t               totalFaults;
+    uint64_t               shaderReadyPeak;
 
     O1GPU_CLIENT          *clients[O1G_MAX_CLIENTS];
 
@@ -820,7 +834,7 @@ static void o1g_log_flush(O1GPU_EXT *e) {
     IO_STATUS_BLOCK iosb;
     o1g_memzero(&iosb, sizeof(iosb));
     HANDLE hf = NULL;
-    if (NT_SUCCESS(ZwCreateFile(&hf, 0x40100080U, &oa, &iosb, NULL, 0x80U, 0x3U, 5U, 0x20U, NULL, 0U)) && hf) {
+    if (NT_SUCCESS(ZwCreateFile(&hf, 0x40100080U, &oa, &iosb, NULL, 0x80U, 0x3U, 5U, 0x22U /* FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH */, NULL, 0U)) && hf) {
         LARGE_INTEGER off;
         off.QuadPart = 0;
         (void)ZwWriteFile(hf, NULL, NULL, NULL, &iosb, e->logBuf, e->logLen, &off, NULL);
@@ -2080,6 +2094,10 @@ static NTSTATUS o1g_wait_group_unlocked(O1GPU_EXT *e, O1G_GROUP *grp, uint32_t s
     uint32_t polls = 0u;
 
     while (!__atomic_load_n(&e->StopFlag, __ATOMIC_ACQUIRE)) {
+        if (e->hwReady) {
+            uint64_t sr = mmio_rd64(&e->maliGpu, MALI_REG_SHADER_READY_LO);
+            if (sr != 0ULL) e->shaderReadyPeak |= sr;
+        }
         completed = o1g_group_read_fence(grp, subqIdx);
         if (completed >= fence) {
             o1g_mutex_lock(&e->devLock);
@@ -2189,12 +2207,15 @@ static void o1g_bringup_worker(PVOID ctx) {
     e->info.stage = 1u;
 
     LARGE_INTEGER delay;
-    delay.QuadPart = -25000000LL; /* 2.5 s settle */
-    (void)KeDelayExecutionThread(0, 0, &delay);
+    delay.QuadPart = -1000000LL; /* 100 ms chunks -> 2.5 s settle, interruptible on StopDevice! */
+    for (int i = 0; i < 25; ++i) {
+        if (__atomic_load_n(&e->StopFlag, __ATOMIC_ACQUIRE)) goto exit_thread;
+        (void)KeDelayExecutionThread(0, 0, &delay);
+    }
     if (__atomic_load_n(&e->StopFlag, __ATOMIC_ACQUIRE)) goto exit_thread;
 
     o1g_mutex_lock(&e->devLock);
-    o1g_log_str(e, "=== o1gpu v2.1.0.1 (Immortalis-G925 MC16 / Mali CSF v13 Stage G2+G3 Telemetry KMD) ===\r\n");
+    o1g_log_str(e, "=== o1gpu v2.2.0.1 (Immortalis-G925 MC16 / Mali CSF v13 Stage G2+G3 Compute+CDO KMD) ===\r\n");
     o1g_log_flush(e);
 
     e->info.stage = 2u;
@@ -2353,6 +2374,7 @@ exit_thread:
  * WDM Client Lookup, Create / Cleanup / Close & Stage G2 IOCTL Dispatch
  * ========================================================================= */
 
+#ifndef O1GPU_WDDM_MODE
 static O1GPU_CLIENT *o1g_find_client(O1GPU_EXT *e, PVOID fileObj) {
     if (!e || !fileObj) return NULL;
     O1GPU_CLIENT *found = NULL;
@@ -2367,8 +2389,21 @@ static O1GPU_CLIENT *o1g_find_client(O1GPU_EXT *e, PVOID fileObj) {
     return found;
 }
 
+static O1GPU_EXT *o1g_dev_to_ext(DEVICE_OBJECT *dev) {
+    if (!dev || !dev->DeviceExtension) return NULL;
+    uint32_t m = *(uint32_t *)dev->DeviceExtension;
+    if (m == O1G_DEV_MAGIC_CDO) return ((O1G_CDO_EXT *)dev->DeviceExtension)->ext;
+    return (O1GPU_EXT *)dev->DeviceExtension;
+}
+
 static NTSTATUS o1g_dispatch_create(DEVICE_OBJECT *dev, IRP *irp) {
-    O1GPU_EXT *e = (O1GPU_EXT *)dev->DeviceExtension;
+    O1GPU_EXT *e = o1g_dev_to_ext(dev);
+    if (!e) {
+        irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+        irp->IoStatus.Information = 0;
+        IofCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_NOT_READY;
+    }
     IO_STACK_LOCATION *sp = irp->Tail.Overlay.CurrentStackLocation;
     PVOID fo = sp->FileObject;
     NTSTATUS st = STATUS_SUCCESS;
@@ -2415,9 +2450,9 @@ static NTSTATUS o1g_dispatch_create(DEVICE_OBJECT *dev, IRP *irp) {
 }
 
 static NTSTATUS o1g_dispatch_cleanup(DEVICE_OBJECT *dev, IRP *irp) {
-    O1GPU_EXT *e = (O1GPU_EXT *)dev->DeviceExtension;
+    O1GPU_EXT *e = o1g_dev_to_ext(dev);
     IO_STACK_LOCATION *sp = irp->Tail.Overlay.CurrentStackLocation;
-    O1GPU_CLIENT *c = o1g_find_client(e, sp->FileObject);
+    O1GPU_CLIENT *c = e ? o1g_find_client(e, sp->FileObject) : NULL;
     if (c) {
         /* IRP_MJ_CLEANUP runs in the owning user process context: unmap all user VA views safely! */
         o1g_cleanup_client(e, c, 1);
@@ -2429,7 +2464,13 @@ static NTSTATUS o1g_dispatch_cleanup(DEVICE_OBJECT *dev, IRP *irp) {
 }
 
 static NTSTATUS o1g_dispatch_close(DEVICE_OBJECT *dev, IRP *irp) {
-    O1GPU_EXT *e = (O1GPU_EXT *)dev->DeviceExtension;
+    O1GPU_EXT *e = o1g_dev_to_ext(dev);
+    if (!e) {
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        irp->IoStatus.Information = 0;
+        IofCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
     IO_STACK_LOCATION *sp = irp->Tail.Overlay.CurrentStackLocation;
     PVOID fo = sp->FileObject;
     O1GPU_CLIENT *c = NULL;
@@ -2451,16 +2492,62 @@ static NTSTATUS o1g_dispatch_close(DEVICE_OBJECT *dev, IRP *irp) {
     IofCompleteRequest(irp, IO_NO_INCREMENT);
     return STATUS_SUCCESS;
 }
+#endif /* !O1GPU_WDDM_MODE */
 
-static NTSTATUS o1g_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
-    O1GPU_EXT *e = (O1GPU_EXT *)dev->DeviceExtension;
-    IO_STACK_LOCATION *sp = irp->Tail.Overlay.CurrentStackLocation;
-    ULONG code   = sp->Parameters.DeviceIoControl.IoControlCode;
-    ULONG inLen  = sp->Parameters.DeviceIoControl.InputBufferLength;
-    ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
-    PVOID buf    = irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS st  = STATUS_INVALID_DEVICE_REQUEST;
+static NTSTATUS o1g_client_create_core(O1GPU_EXT *e, PVOID ownerTag, O1GPU_CLIENT **outCli) {
+    if (!e || !outCli) return STATUS_INVALID_PARAMETER;
+    *outCli = NULL;
+    O1GPU_CLIENT *c = (O1GPU_CLIENT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(O1GPU_CLIENT), O1GPU_POOL_TAG);
+    if (!c) return STATUS_NO_MEMORY;
+    o1g_memzero(c, sizeof(*c));
+    c->fileObject = ownerTag;
+    c->nextTilerHandle = 1ULL;
+    o1g_mutex_init(&c->cliLock);
+    xring_mali_kmd_client_init(&c->kmd, XRING_MALI_USER_VA_MIN, XRING_MALI_USER_VA_MAX);
+    if (xring_mali_lpae_init_dynamic(&c->asLpae, &g_o1g_dyn_pt_ops, &c->ptPool,
+                                     O1G_PT_MAX_SLABS * O1G_PT_TABLES_PER_SLAB) != XRING_MALI_OK) {
+        o1g_pt_pool_release(&c->ptPool);
+        ExFreePoolWithTag(c, O1GPU_POOL_TAG);
+        return STATUS_NO_MEMORY;
+    }
+    o1g_mutex_lock(&e->devLock);
+    int slot = -1;
+    for (uint32_t i = 0; i < O1G_MAX_CLIENTS; ++i) {
+        if (!e->clients[i]) { slot = (int)i; break; }
+    }
+    if (slot < 0) {
+        o1g_mutex_unlock(&e->devLock);
+        o1g_pt_pool_release(&c->ptPool);
+        ExFreePoolWithTag(c, O1GPU_POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    c->clientId = e->nextClientId++;
+    e->clients[slot] = c;
+    o1g_mutex_unlock(&e->devLock);
+    *outCli = c;
+    return STATUS_SUCCESS;
+}
+
+static void o1g_client_destroy_core(O1GPU_EXT *e, O1GPU_CLIENT *c, int unmapUser) {
+    if (!e || !c) return;
+    o1g_mutex_lock(&e->devLock);
+    for (uint32_t i = 0; i < O1G_MAX_CLIENTS; ++i) {
+        if (e->clients[i] == c) {
+            e->clients[i] = NULL;
+            break;
+        }
+    }
+    o1g_mutex_unlock(&e->devLock);
+    o1g_cleanup_client(e, c, unmapUser);
+    ExFreePoolWithTag(c, O1GPU_POOL_TAG);
+}
+
+static NTSTATUS o1g_ioctl_core(O1GPU_EXT *e, O1GPU_CLIENT *c, ULONG code,
+                               PVOID buf, ULONG inLen, ULONG outLen, ULONG_PTR *infoOut) {
+    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
+    if (infoOut) *infoOut = 0;
+    if (!e) return STATUS_INVALID_PARAMETER;
 
     if (code == IOCTL_O1GPU_GET_INFO) {
         if (!buf || outLen < sizeof(O1GPU_INFO)) st = STATUS_BUFFER_TOO_SMALL;
@@ -2522,12 +2609,14 @@ static NTSTATUS o1g_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
             o1g_mutex_lock(&e->devLock);
             out = e->lastFaultDiag;
             if (e->hwReady) {
-                out.shader_ready     = mmio_rd64(&e->maliGpu, MALI_REG_SHADER_READY_LO);
-                out.l2_ready         = mmio_rd64(&e->maliGpu, MALI_REG_L2_READY_LO);
-                out.tiler_ready      = mmio_rd64(&e->maliGpu, MALI_REG_TILER_READY_LO);
-                out.mcu_status       = mmio_rd32(&e->maliGpu, MALI_REG_MCU_STATUS);
-                out.gpu_faultstatus  = mmio_rd32(&e->maliGpu, MALI_REG_GPU_FAULTSTATUS);
-                out.gpu_faultaddress = mmio_rd64(&e->maliGpu, MALI_REG_GPU_FAULTADDRESS_LO);
+                out.shader_ready      = mmio_rd64(&e->maliGpu, MALI_REG_SHADER_READY_LO);
+                e->shaderReadyPeak   |= out.shader_ready;
+                out.shader_ready_peak = e->shaderReadyPeak;
+                out.l2_ready          = mmio_rd64(&e->maliGpu, MALI_REG_L2_READY_LO);
+                out.tiler_ready       = mmio_rd64(&e->maliGpu, MALI_REG_TILER_READY_LO);
+                out.mcu_status        = mmio_rd32(&e->maliGpu, MALI_REG_MCU_STATUS);
+                out.gpu_faultstatus   = mmio_rd32(&e->maliGpu, MALI_REG_GPU_FAULTSTATUS);
+                out.gpu_faultaddress  = mmio_rd64(&e->maliGpu, MALI_REG_GPU_FAULTADDRESS_LO);
             }
             o1g_mutex_unlock(&e->devLock);
             o1g_memcpy(buf, &out, sizeof(out));
@@ -2542,7 +2631,6 @@ static NTSTATUS o1g_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
         goto done;
     }
 
-    O1GPU_CLIENT *c = o1g_find_client(e, sp->FileObject);
     if (!c) {
         st = STATUS_INVALID_PARAMETER;
         goto done;
@@ -3001,6 +3089,29 @@ static NTSTATUS o1g_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
             }
             break;
         }
+        case IOCTL_O1GPU_BO_CPU_SYNC: {
+            if (!buf || inLen < sizeof(XringMaliAbiBoCpuSync)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+            XringMaliAbiBoCpuSync req;
+            o1g_memcpy(&req, buf, sizeof(req));
+            if (req.reserved != 0u ||
+                (req.direction != XRING_MALI_SYNC_TO_DEVICE && req.direction != XRING_MALI_SYNC_FROM_DEVICE)) {
+                st = STATUS_INVALID_PARAMETER; break;
+            }
+            xring_mali_kmd_bo_t *bo = xring_mali_kmd_bo_find(&c->kmd, req.handle);
+            O1G_BO_OBJ *obj = bo ? (O1G_BO_OBJ *)bo->os_cookie : NULL;
+            if (!obj || !obj->buf.cpu) { st = STATUS_NOT_FOUND; break; }
+            uint64_t syncSz = req.size ? req.size : (obj->buf.bytes - req.offset);
+            if (req.offset > obj->buf.bytes || syncSz > (obj->buf.bytes - req.offset)) {
+                st = STATUS_INVALID_PARAMETER; break;
+            }
+            if (syncSz > 0ULL) {
+                dcache_civac_range(obj->buf.cpu + (size_t)req.offset, (SIZE_T)syncSz);
+                dsb_oshst();
+            }
+            o1g_flush_client_as_if_resident(e, c->clientId, 1);
+            st = STATUS_SUCCESS;
+            break;
+        }
         default:
             st = STATUS_INVALID_DEVICE_REQUEST;
             break;
@@ -3009,6 +3120,57 @@ static NTSTATUS o1g_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
     o1g_mutex_unlock(&c->cliLock);
 
 done:
+    if (infoOut) *infoOut = info;
+    return st;
+}
+
+static void o1g_ext_init_core(O1GPU_EXT *e) {
+    o1g_memzero(e, sizeof(*e));
+    e->nextClientId = 1ULL;
+    e->nextGroupId  = 1ULL;
+    o1g_mutex_init(&e->devLock);
+    (void)xring_mali_lru_init(&e->asLru,  XRING_MALI_HW_USER_AS_FIRST, 7u);
+    (void)xring_mali_lru_init(&e->csgLru, 0u, XRING_MALI_HW_CSG_COUNT);
+}
+
+static void o1g_start_bringup_thread(O1GPU_EXT *e) {
+    if (!e || e->WorkerThreadObj) return;
+    __atomic_store_n(&e->StopFlag, 0, __ATOMIC_RELEASE);
+    HANDLE th = NULL;
+    if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001F03FFU, NULL, NULL, NULL, o1g_bringup_worker, e))) {
+        (void)ObReferenceObjectByHandle(th, 0x001F03FFU, NULL, 0, &e->WorkerThreadObj, NULL);
+        ZwClose(th);
+    }
+}
+
+static void o1g_stop_worker(O1GPU_EXT *e) {
+    __atomic_store_n(&e->StopFlag, 1, __ATOMIC_RELEASE);
+    if (e->WorkerThreadObj) {
+        KeWaitForSingleObject(e->WorkerThreadObj, 0, 0, 0, NULL);
+        ObDereferenceObject(e->WorkerThreadObj);
+        e->WorkerThreadObj = NULL;
+    }
+}
+
+#ifndef O1GPU_WDDM_MODE
+
+static NTSTATUS o1g_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
+    O1GPU_EXT *e = o1g_dev_to_ext(dev);
+    if (!e) {
+        irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+        irp->IoStatus.Information = 0;
+        IofCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    IO_STACK_LOCATION *sp = irp->Tail.Overlay.CurrentStackLocation;
+    O1GPU_CLIENT *c = o1g_find_client(e, sp->FileObject);
+    ULONG_PTR info = 0;
+    NTSTATUS st = o1g_ioctl_core(e, c,
+                                 sp->Parameters.DeviceIoControl.IoControlCode,
+                                 irp->AssociatedIrp.SystemBuffer,
+                                 sp->Parameters.DeviceIoControl.InputBufferLength,
+                                 sp->Parameters.DeviceIoControl.OutputBufferLength,
+                                 &info);
     irp->IoStatus.Status = st;
     irp->IoStatus.Information = info;
     IofCompleteRequest(irp, IO_NO_INCREMENT);
@@ -3047,15 +3209,6 @@ static NTSTATUS o1g_forward_sync(DEVICE_OBJECT *lower, IRP *irp) {
     return st;
 }
 
-static void o1g_stop_worker(O1GPU_EXT *e) {
-    __atomic_store_n(&e->StopFlag, 1, __ATOMIC_RELEASE);
-    if (e->WorkerThreadObj) {
-        KeWaitForSingleObject(e->WorkerThreadObj, 0, 0, 0, NULL);
-        ObDereferenceObject(e->WorkerThreadObj);
-        e->WorkerThreadObj = NULL;
-    }
-}
-
 static NTSTATUS o1g_dispatch_power(DEVICE_OBJECT *dev, IRP *irp) {
     O1GPU_EXT *e = (O1GPU_EXT *)dev->DeviceExtension;
     PoStartNextPowerIrp(irp);
@@ -3092,6 +3245,12 @@ static NTSTATUS o1g_dispatch_pnp(DEVICE_OBJECT *dev, IRP *irp) {
                 (void)IoDeleteSymbolicLink(&sym);
                 e->SymLinkCreated = 0;
             }
+            if (e->Cdo) {
+                O1G_CDO_EXT *ce = (O1G_CDO_EXT *)e->Cdo->DeviceExtension;
+                if (ce) ce->ext = NULL;
+                IoDeleteDevice(e->Cdo);
+                e->Cdo = NULL;
+            }
             DEVICE_OBJECT *lower = e->LowerDevice;
             irp->IoStatus.Status = STATUS_SUCCESS;
             o1g_skip_and_pass(irp);
@@ -3113,6 +3272,12 @@ static NTSTATUS o1g_dispatch_pnp(DEVICE_OBJECT *dev, IRP *irp) {
 }
 
 static NTSTATUS o1g_dispatch_pass(DEVICE_OBJECT *dev, IRP *irp) {
+    if (!dev || !dev->DeviceExtension || *(uint32_t *)dev->DeviceExtension == O1G_DEV_MAGIC_CDO) {
+        irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        irp->IoStatus.Information = 0;
+        IofCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
     O1GPU_EXT *e = (O1GPU_EXT *)dev->DeviceExtension;
     o1g_skip_and_pass(irp);
     return IofCallDriver(e->LowerDevice, irp);
@@ -3123,13 +3288,15 @@ static NTSTATUS o1g_add_device(DRIVER_OBJECT *drv, DEVICE_OBJECT *pdo) {
     RtlInitUnicodeString(&devName, L"\\Device\\O1Gpu");
     RtlInitUnicodeString(&symName, L"\\DosDevices\\O1Gpu");
 
+    /* Unnamed PnP FDO attached to Display PDO (avoids Display-class SYSTEM-only ACL on user CDO!) */
     DEVICE_OBJECT *fdo = NULL;
-    NTSTATUS st = IoCreateDevice(drv, (ULONG)sizeof(O1GPU_EXT), &devName,
+    NTSTATUS st = IoCreateDevice(drv, (ULONG)sizeof(O1GPU_EXT), NULL,
                                  FILE_DEVICE_UNKNOWN, 0U, 0, &fdo);
     if (!NT_SUCCESS(st) || !fdo) return st;
 
     O1GPU_EXT *e = (O1GPU_EXT *)fdo->DeviceExtension;
     o1g_memzero(e, sizeof(*e));
+    e->devMagic = O1G_DEV_MAGIC_FDO;
     e->Fdo = fdo;
     e->nextClientId = 1ULL;
     e->nextGroupId  = 1ULL;
@@ -3142,9 +3309,24 @@ static NTSTATUS o1g_add_device(DRIVER_OBJECT *drv, DEVICE_OBJECT *pdo) {
         IoDeleteDevice(fdo);
         return STATUS_UNSUCCESSFUL;
     }
-    if (NT_SUCCESS(IoCreateSymbolicLink(&symName, &devName))) {
-        e->SymLinkCreated = 1;
+
+    /* Standalone unattached Control Device Object (\Device\O1Gpu -> \\.\O1Gpu) with permissive user ACL */
+    DEVICE_OBJECT *cdo = NULL;
+    if (NT_SUCCESS(IoCreateDevice(drv, (ULONG)sizeof(O1G_CDO_EXT), &devName,
+                                  FILE_DEVICE_UNKNOWN, 0U, 0, &cdo)) && cdo) {
+        O1G_CDO_EXT *ce = (O1G_CDO_EXT *)cdo->DeviceExtension;
+        ce->devMagic = O1G_DEV_MAGIC_CDO;
+        ce->pad0     = 0U;
+        ce->ext      = e;
+        e->Cdo       = cdo;
+        (void)IoDeleteSymbolicLink(&symName);
+        if (NT_SUCCESS(IoCreateSymbolicLink(&symName, &devName))) {
+            e->SymLinkCreated = 1;
+        }
+        cdo->Flags |= DO_BUFFERED_IO;
+        cdo->Flags &= ~DO_DEVICE_INITIALIZING;
     }
+
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
@@ -3168,4 +3350,65 @@ NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject, PUNICODE_STRING RegistryPath) 
     return STATUS_SUCCESS;
 }
 
+#else /* O1GPU_WDDM_MODE: Export clean C bridge to o1gpu_wddm.c (2-TU link) */
+
+__declspec(dllimport) uint8_t KeGetCurrentIrql(void);
+
+void *o1g_wddm_hw_start(void) {
+    O1GPU_EXT *e = (O1GPU_EXT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(O1GPU_EXT), O1GPU_POOL_TAG);
+    if (!e) return NULL;
+    o1g_ext_init_core(e);
+    o1g_log_str(e, "WDDM25_START v3.1.0.0 nodes=3 sources=0 children=0 (GpuMmu 0x8078 + VidSch MaliCSF)\r\n");
+    o1g_log_flush(e);
+    o1g_start_bringup_thread(e);
+    return e;
+}
+
+void o1g_wddm_log(void *hw, const char *tag, uint64_t a, uint64_t b) {
+    O1GPU_EXT *e = (O1GPU_EXT *)hw;
+    if (!e || !tag) return;
+    if (KeGetCurrentIrql() != 0u) return; /* Strictly PASSIVE_LEVEL only before ZwCreateFile */
+    o1g_log_str(e, "WDDM ");
+    o1g_log_str(e, tag);
+    o1g_log_str(e, " a=0x"); o1g_log_hex(e, a, 16);
+    o1g_log_str(e, " b=0x"); o1g_log_hex(e, b, 8);
+    o1g_log_str(e, "\r\n");
+    o1g_log_flush(e);
+}
+
+void o1g_wddm_hw_stop(void *hw) {
+    O1GPU_EXT *e = (O1GPU_EXT *)hw;
+    if (!e) return;
+    o1g_stop_worker(e);
+    o1g_teardown_hw(e);
+    ExFreePoolWithTag(e, O1GPU_POOL_TAG);
+}
+
+int32_t o1g_wddm_client_create(void *hw, void *ownerTag, void **outCli) {
+    O1GPU_CLIENT *c = NULL;
+    NTSTATUS st = o1g_client_create_core((O1GPU_EXT *)hw, ownerTag, &c);
+    if (outCli) *outCli = c;
+    return (int32_t)st;
+}
+
+void o1g_wddm_client_destroy(void *hw, void *cli, int unmapUser) {
+    o1g_client_destroy_core((O1GPU_EXT *)hw, (O1GPU_CLIENT *)cli, unmapUser);
+}
+
+int32_t o1g_wddm_ioctl(void *hw, void *cli, uint32_t code, void *buf, uint32_t inLen, uint32_t outLen, uint64_t *infoOut) {
+    ULONG_PTR info = 0;
+    NTSTATUS st = o1g_ioctl_core((O1GPU_EXT *)hw, (O1GPU_CLIENT *)cli, code, buf, inLen, outLen, &info);
+    if (infoOut) *infoOut = (uint64_t)info;
+    return (int32_t)st;
+}
+
+int o1g_wddm_get_hw_clock(void *hw, uint64_t *freqOut, uint64_t *tsOut) {
+    O1GPU_EXT *e = (O1GPU_EXT *)hw;
+    if (!e || !e->hwReady) return 0;
+    if (tsOut) *tsOut = mmio_rd64_coherent(&e->maliGpu, MALI_REG_TIMESTAMP_LO);
+    if (freqOut) *freqOut = e->devInfo.timestamp_frequency ? e->devInfo.timestamp_frequency : 38400000ULL;
+    return 1;
+}
+
+#endif /* !O1GPU_WDDM_MODE */
 #endif /* !O1GPU_HOST_TEST */

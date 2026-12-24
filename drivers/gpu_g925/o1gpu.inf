@@ -6,7 +6,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = o1gpu.cat
-DriverVer   = 12/20/2026,2.1.0.1
+DriverVer   = 12/23/2026,2.2.0.1
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -26,6 +26,12 @@ o1gpu.sys = 1,,
 
 [O1Gpu_Install.NT]
 CopyFiles = O1Gpu.CopyFiles
+
+[O1Gpu_Install.NT.HW]
+AddReg = O1Gpu_Security_AddReg
+
+[O1Gpu_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)"
 
 [O1Gpu.CopyFiles]
 o1gpu.sys,,,0x100

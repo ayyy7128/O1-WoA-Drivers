@@ -1,0 +1,54 @@
+;
+; o1batt.inf - Xiaomi XRING O1 Battery Fuel Gauge (bq27z561), Fast-Charge (SC6601A)
+;              & USB-C PD DRP Pass-Through Native Battery Miniclass Driver
+;
+; Targets:
+;   - jinghu (Xiaomi Pad 7 Ultra, O80, 2S pack, ACPI\XRNG2756)
+;   - dijun  (Xiaomi 15S Pro,     O2S, 1S pack, ACPI\XRNG2756)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %ManufacturerName%
+CatalogFile = o1batt.cat
+DriverVer   = 12/24/2026,1.0.0.6
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+o1batt.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = XRING_O1,NTarm64
+
+[XRING_O1.NTarm64]
+%O1Batt.DeviceDesc% = O1Batt_Install, ACPI\XRNG2756
+
+[O1Batt_Install.NTarm64]
+CopyFiles = O1Batt_CopyFiles
+
+[O1Batt_CopyFiles]
+o1batt.sys
+
+[O1Batt_Install.NTarm64.Services]
+AddService = o1batt, 0x00000002, O1Batt_Service_Inst
+
+[O1Batt_Service_Inst]
+DisplayName    = %O1Batt.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\o1batt.sys
+
+[Strings]
+ManufacturerName   = "Xiaomi XRING O1 WOA Project"
+DiskName           = "XRING O1 Battery & PD Driver Disk"
+O1Batt.DeviceDesc  = "Xiaomi XRING O1 Battery & USB-C PD Controller"
+O1Batt.ServiceDesc = "Xiaomi XRING O1 Battery & Fast-Charge Service"

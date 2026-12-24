@@ -1,0 +1,79 @@
+;=============================================================================
+; o1wifi.inf — Xiaomi Pad 7 Ultra (jinghu, XRING O1 + MT6639)
+; Windows 11 Build 26100/26200 ARM64 Native Wi-Fi WDI 1.1.12 Lower Edge Driver
+;=============================================================================
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/24/2026,1.0.2.2
+CatalogFile = o1wifi.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%MfgName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = O1WifiWdi.Install, ACPI\XRNG6639
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+o1wifi.sys = 1,,
+
+[O1WifiWdi.Install.NTARM64]
+Include         = netvwifibus.inf
+Needs           = VWiFiBus
+Characteristics = 0x84          ; NCF_PHYSICAL | NCF_HAS_UI
+BusType         = 15            ; PNPBus (ACPI\XRNG6639)
+*IfType         = 71            ; IF_TYPE_IEEE80211
+*MediaType      = 16            ; NdisMediumNative802_11
+*PhysicalMediaType = 9          ; NdisPhysicalMediumNative802_11
+AddReg          = O1WifiWdi.Reg
+CopyFiles       = O1WifiWdi.CopyFiles
+
+[O1WifiWdi.Install.NTARM64.HW]
+Include         = netvwifibus.inf
+Needs           = VWiFiBus.HW
+
+[O1WifiWdi.Install.NTARM64.Services]
+Include         = netvwifibus.inf
+Needs           = VWiFiBus.Services
+AddService      = o1wifi, 2, O1WifiWdi.Service
+
+[O1WifiWdi.Install.NTARM64.Interfaces]
+Include         = netvwifibus.inf
+Needs           = VWiFiBus.Interfaces
+
+[O1WifiWdi.CopyFiles]
+o1wifi.sys,,,2
+
+[O1WifiWdi.Reg]
+HKR, Ndi,                         Service,            0,          "o1wifi"
+HKR, Ndi\Interfaces,              UpperRange,         0,          "ndis5"
+HKR, Ndi\Interfaces,              LowerRange,         0,          "wlan,ethernet,vwifi"
+HKR, ,                            *IfType,            0x00010001, 71
+HKR, ,                            *MediaType,         0x00010001, 16
+HKR, ,                            *PhysicalMediaType, 0x00010001, 9
+HKR, ,                            DeviceProfile,      0,          "jinghu"
+
+[O1WifiWdi.Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\o1wifi.sys
+LoadOrderGroup = NDIS
+
+[Strings]
+ProviderName = "XRING O1 WoA Project"
+MfgName      = "Xiaomi / XRING O1 (jinghu)"
+DeviceDesc   = "XRING O1 MT6639 Wi-Fi 7 Native WDI Adapter (jinghu)"
+ServiceDesc  = "XRING O1 MT6639 Wi-Fi 7 WDI Miniport Driver"
+DiskName     = "XRING O1 Native Wi-Fi WDI Driver Disk"

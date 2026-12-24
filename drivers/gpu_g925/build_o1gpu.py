@@ -86,21 +86,28 @@ ZwWriteFile
 KERNEL32_DEF = """LIBRARY kernel32.dll
 EXPORTS
 CloseHandle
+CreateEventW
 CreateFileW
 DeviceIoControl
 ExitProcess
+FreeLibrary
 GetCommandLineW
 GetLastError
+GetProcAddress
 GetStdHandle
+LoadLibraryA
 QueryPerformanceCounter
 QueryPerformanceFrequency
+ResetEvent
 Sleep
+WaitForSingleObject
 WriteFile
 """
 
 HOST_TEST_C = r"""
 #define O1GPU_HOST_TEST 1
 #include "o1gpu.c"
+#include "o1gpu_v13_cs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -152,6 +159,7 @@ static void test_stage_g2_kmd_helpers(void) {
     assert(sizeof(O1GPU_BO_CPU_MAP_REPLY) == 24u);
     assert(sizeof(O1GPU_BO_CPU_UNMAP) == 24u);
     assert(sizeof(O1GPU_GROUP_CREATE_REPLY) == 40u);
+    assert(sizeof(O1GPU_DIAG) == 96u);
     assert(sizeof(XringMaliAbiDeviceInfo) == 184u);
 
     /* Doorbells DB1..DB23: never DB0 (MCU), unique per subqueue inside every CSG */
@@ -190,10 +198,50 @@ static void test_stage_g2_kmd_helpers(void) {
     printf("[PASS] Stage G2 ABI v2 structs, DB1..23 spread, AS0 slot windows & AS1..7 LRU eviction verified\n");
 }
 
+static void test_v13_compute_cs_and_shaders(void) {
+    /* Verify Mali Arch v13 CS instruction bit-encodings against v13.xml */
+    assert(o1g_v13_cs_req_resource(1, 0, 0, 0) == 0x2200000000000001ULL);
+    assert(o1g_v13_cs_req_resource(0, 0, 0, 0) == 0x2200000000000000ULL);
+    assert(o1g_v13_cs_set_sb_entry(0, 0) == 0x1700000000000000ULL);
+    assert(o1g_v13_cs_run_compute(1, O1G_V13_TASK_AXIS_X, 0, 0, 0, 0, 0) == 0x0400000000000001ULL);
+    assert(o1g_v13_cs_run_compute(8, O1G_V13_TASK_AXIS_Y, 0, 0, 0, 0, 0) == 0x0400000000004008ULL);
+
+    /* Verify WG_SIZE packing: (64, 1, 1) => 63; (8, 8, 1) => 7 | (7 << 10) */
+    assert(o1g_v13_pack_wg_size(64u, 1u, 1u, 0u) == 63u);
+    assert(o1g_v13_pack_wg_size(8u, 8u, 1u, 0u) == (7u | (7u << 10)));
+
+    /* Verify SPD & TSD packing */
+    uint32_t spd[8], tsd[8];
+    o1g_v13_pack_spd_compute(spd, 0x0000000010100000ULL, O1G_V13_PRELOAD_GLOBAL_ID_X, O1G_V13_REG_ALLOC_64_PER_THREAD);
+    assert(spd[0] == (8u | (1u << 4)));
+    assert(spd[1] == 0x1000u);
+    assert(spd[2] == 0x10100000u && spd[3] == 0u);
+    o1g_v13_pack_tsd_empty(tsd);
+    assert(tsd[0] == 0u && tsd[1] == 0x1Fu);
+
+    /* Verify full 18-qword compute dispatch CS & FAU[63:56] slot count in r9 */
+    uint64_t cs[O1G_V13_COMPUTE_DISPATCH_QWORDS];
+    uint32_t n = o1g_v13_emit_compute_dispatch(
+        cs, 0ULL, 0x10110080ULL, 2u, 0x10110000ULL, 0x10110040ULL,
+        8u, 8u, 1u, 128u, 128u, 1u, 8u, O1G_V13_TASK_AXIS_Y);
+    assert(n == O1G_V13_COMPUTE_DISPATCH_QWORDS);
+    /* cs[2] is MOVE32 r9, (2 << 24) */
+    assert(cs[2] == xring_mali_cs_move32(9u, 0x02000000u));
+    assert(cs[15] == 0x0400000000004008ULL);
+
+    /* Verify assembled Valhall shader terminators (NOP.wait0 + NOP.end) */
+    assert(g_o1g_valhall_compute_verify_1d[5] == 0x0800C00000000000ULL);
+    assert(g_o1g_valhall_compute_verify_1d[6] == 0x7800C00000000000ULL);
+    assert(g_o1g_valhall_render_2d_bgra[14] == 0x0800C00000000000ULL);
+    assert(g_o1g_valhall_render_2d_bgra[15] == 0x7800C00000000000ULL);
+    printf("[PASS] Mali v13 RUN_COMPUTE/SPD/TSD/FAU encoders & Valhall 5th-Gen shader binaries verified\n");
+}
+
 int main(void) {
     test_real_jinghu_fw_parse();
     test_lpae_and_submit_packet();
     test_stage_g2_kmd_helpers();
+    test_v13_compute_cs_and_shaders();
     return 0;
 }
 """

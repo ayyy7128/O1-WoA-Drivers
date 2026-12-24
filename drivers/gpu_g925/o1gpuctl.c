@@ -20,6 +20,8 @@
 #include "XringMaliCsfRegs.h"
 #include "XringMaliCsfCore.h"
 #include "o1gpu_ioctl.h"
+#include "o1gpu_v13_cs.h"
+#include "o1gpu_win_bridge.h"
 
 typedef int32_t  BOOL;
 typedef uint8_t  BYTE;
@@ -41,17 +43,8 @@ typedef void    *HANDLE;
 
 __declspec(dllimport) WCHAR *GetCommandLineW(void);
 __declspec(dllimport) HANDLE GetStdHandle(DWORD nStdHandle);
-__declspec(dllimport) HANDLE CreateFileW(const WCHAR *lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
-                                         void *lpSecurityAttributes, DWORD dwCreationDisposition,
-                                         DWORD dwFlagsAndAttributes, HANDLE hTemplateFile);
 __declspec(dllimport) BOOL   WriteFile(HANDLE hFile, const void *lpBuffer, DWORD nNumberOfBytesToWrite,
                                        DWORD *lpNumberOfBytesWritten, void *lpOverlapped);
-__declspec(dllimport) BOOL   DeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode,
-                                             void *lpInBuffer, DWORD nInBufferSize,
-                                             void *lpOutBuffer, DWORD nOutBufferSize,
-                                             DWORD *lpBytesReturned, void *lpOverlapped);
-__declspec(dllimport) BOOL   CloseHandle(HANDLE hObject);
-__declspec(dllimport) DWORD  GetLastError(void);
 __declspec(dllimport) void   Sleep(DWORD dwMilliseconds);
 __declspec(dllimport) BOOL   QueryPerformanceCounter(LONGLONG *lpPerformanceCount);
 __declspec(dllimport) BOOL   QueryPerformanceFrequency(LONGLONG *lpFrequency);
@@ -130,25 +123,52 @@ static int wcmd_contains_ascii(const WCHAR *w, const char *needle) {
     return 0;
 }
 
-static BOOL ioctl_call(HANDLE h, DWORD code, void *inBuf, DWORD inLen, void *outBuf, DWORD outLen, DWORD *retOut) {
-    DWORD ret = 0;
-    BOOL ok = DeviceIoControl(h, code, inBuf, inLen, outBuf, outLen, &ret, NULL);
+static BOOL ioctl_call(O1GPU_BRIDGE *h, DWORD code, void *inBuf, DWORD inLen, void *outBuf, DWORD outLen, DWORD *retOut) {
+    uint32_t ret = 0;
+    int ok = o1gpu_bridge_ioctl(h, code, inBuf, inLen, outBuf, outLen, &ret);
     if (retOut) *retOut = ret;
-    return ok;
+    return ok ? 1 : 0;
 }
 
-static HANDLE open_gpu_wait(void) {
+static int open_gpu_wait(O1GPU_BRIDGE *b) {
     for (int attempt = 0; attempt < 60; ++attempt) {
-        HANDLE h = CreateFileW(L"\\\\.\\O1Gpu", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h != INVALID_HANDLE_VALUE) return h;
+        if (o1gpu_bridge_open(b)) return 1;
         Sleep(250);
     }
-    return INVALID_HANDLE_VALUE;
+    return 0;
 }
 
-static int run_stage_g2_selftest(HANDLE h, const XringMaliAbiDeviceInfo *dev, LONGLONG qpcFreq) {
+static void write_bmp_256x256(const WCHAR *path, const uint32_t *bgra, uint32_t stridePx) {
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    const uint32_t w = 256u, h = 256u;
+    const uint32_t pixBytes = w * h * 4u;
+    const uint32_t fileBytes = 54u + pixBytes;
+    BYTE hdr[54];
+    u_zero(hdr, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    hdr[2] = (BYTE)(fileBytes & 0xFFu); hdr[3] = (BYTE)((fileBytes >> 8) & 0xFFu);
+    hdr[4] = (BYTE)((fileBytes >> 16) & 0xFFu); hdr[5] = (BYTE)((fileBytes >> 24) & 0xFFu);
+    hdr[10] = 54u; /* pixel data offset */
+    hdr[14] = 40u; /* BITMAPINFOHEADER size */
+    hdr[18] = (BYTE)(w & 0xFFu); hdr[19] = (BYTE)((w >> 8) & 0xFFu);
+    /* negative height = top-down 32-bit BGRA BMP */
+    uint32_t negH = (uint32_t)(-(int32_t)h);
+    hdr[22] = (BYTE)(negH & 0xFFu); hdr[23] = (BYTE)((negH >> 8) & 0xFFu);
+    hdr[24] = (BYTE)((negH >> 16) & 0xFFu); hdr[25] = (BYTE)((negH >> 24) & 0xFFu);
+    hdr[26] = 1u;  /* planes */
+    hdr[28] = 32u; /* bpp */
+    hdr[34] = (BYTE)(pixBytes & 0xFFu); hdr[35] = (BYTE)((pixBytes >> 8) & 0xFFu);
+    hdr[36] = (BYTE)((pixBytes >> 16) & 0xFFu); hdr[37] = (BYTE)((pixBytes >> 24) & 0xFFu);
+    DWORD bw = 0;
+    (void)WriteFile(hf, hdr, sizeof(hdr), &bw, NULL);
+    for (uint32_t y = 0; y < h; ++y) {
+        (void)WriteFile(hf, (const void *)(bgra + (size_t)y * stridePx), w * 4u, &bw, NULL);
+    }
+    CloseHandle(hf);
+}
+
+static int run_stage_g2_selftest(O1GPU_BRIDGE *h, const XringMaliAbiDeviceInfo *dev, LONGLONG qpcFreq) {
     const uint64_t CMD_VA  = 0x0000000010000000ULL;
     const uint64_t DATA_VA = 0x0000000010020000ULL;
     const uint64_t BO_SZ   = 65536ULL;
@@ -170,7 +190,7 @@ static int run_stage_g2_selftest(HANDLE h, const XringMaliAbiDeviceInfo *dev, LO
     int rc = 1;
     DWORD br = 0;
 
-    out_str("\r\n--- Stage G2+G3 Userspace->KMD->G925 MC16 Verification (8/8) ---\r\n");
+    out_str("\r\n--- Stage G2+G3+Compute Userspace->KMD->G925 MC16 Verification (10/10) ---\r\n");
 
     /* 1. BO_ALLOC (cmd + data) */
     {
@@ -479,12 +499,11 @@ static int run_stage_g2_selftest(HANDLE h, const XringMaliAbiDeviceInfo *dev, LO
 
     /* 8. Test D: Dual-Client Concurrent LPAE Address Space Isolation (Same GPU VA 0x10020000 in 2 Clients!) */
     {
-        HANDLE h2 = CreateFileW(L"\\\\.\\O1Gpu", GENERIC_READ | GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
+        O1GPU_BRIDGE b2;
         int okD = 0;
         uint32_t v1 = 0, v2 = 0;
-        if (h2 != INVALID_HANDLE_VALUE) {
+        if (o1gpu_bridge_open(&b2)) {
+            O1GPU_BRIDGE *h2 = &b2;
             XringMaliAbiBoAlloc areq = { 4096ULL, XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
             XringMaliAbiBoAllocReply c2Rep, d2Rep;
             O1GPU_BO_CPU_MAP_REPLY c2Map, d2Map;
@@ -546,14 +565,275 @@ static int run_stage_g2_selftest(HANDLE h, const XringMaliAbiDeviceInfo *dev, LO
                     }
                 }
             }
-            CloseHandle(h2);
+            o1gpu_bridge_close(&b2);
         }
-        out_str("[8/8] TEST_D (2-Client Concurrent AS1/AS2 MMU Isolation): ");
+        out_str("[8/10] TEST_D (2-Client Concurrent AS1/AS2 MMU Isolation): ");
         out_str(okD ? "PASS" : "FAIL");
         out_str(" cli1=0x"); out_hex(v1, 8);
         out_str(" cli2=0x"); out_hex(v2, 8);
         out_str("\r\n");
         if (!okD) goto cleanup;
+    }
+
+    /* 9. Test E: Real 16-Core Valhall 5th-Gen Compute Shader (RUN_COMPUTE, 4096 threads!) */
+    {
+        const uint64_t SH_VA   = 0x0000000010100000ULL;
+        const uint64_t DESC_VA = 0x0000000010110000ULL;
+        const uint64_t CS_VA   = 0x0000000010120000ULL;
+        const uint64_t OUT_VA  = 0x0000000010200000ULL;
+        const uint32_t NUM_ELEMS = 4096u; /* 64 workgroups x 64 threads */
+
+        XringMaliAbiBoAlloc areq = { 65536ULL, XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+        XringMaliAbiBoAllocReply shRep, descRep, outRep;
+        O1GPU_BO_CPU_MAP_REPLY shMap, descMap, outMap;
+        u_zero(&shRep, sizeof(shRep)); u_zero(&descRep, sizeof(descRep)); u_zero(&outRep, sizeof(outRep));
+        u_zero(&shMap, sizeof(shMap)); u_zero(&descMap, sizeof(descMap)); u_zero(&outMap, sizeof(outMap));
+
+        int okE = 0;
+        uint32_t mismatches = 0u, firstBadIdx = 0u, firstBadGot = 0u, firstBadExp = 0u;
+        uint64_t execUs = 0ULL;
+        O1GPU_DIAG diagE;
+        u_zero(&diagE, sizeof(diagE));
+
+        if (ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areq, sizeof(areq), &shRep, sizeof(shRep), &br) &&
+            ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areq, sizeof(areq), &descRep, sizeof(descRep), &br) &&
+            ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areq, sizeof(areq), &outRep, sizeof(outRep), &br)) {
+            XringMaliAbiBoCpuMap m1 = { shRep.handle }, m2 = { descRep.handle }, m3 = { outRep.handle };
+            XringMaliAbiVmMap v1, v2, v3, v4;
+            XringMaliAbiVmMapReply vr;
+            u_zero(&v1, sizeof(v1)); u_zero(&v2, sizeof(v2)); u_zero(&v3, sizeof(v3)); u_zero(&v4, sizeof(v4));
+            v1.handle = shRep.handle;   v1.gpu_va = SH_VA;   v1.size = 4096ULL;  v1.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_EXEC;
+            v2.handle = descRep.handle; v2.gpu_va = DESC_VA; v2.size = 4096ULL;  v2.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE | XRING_MALI_VM_FLAG_NON_CACHEABLE;
+            v3.handle = descRep.handle; v3.gpu_va = CS_VA;   v3.size = 4096ULL;  v3.bo_offset = 4096ULL; v3.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_NON_CACHEABLE;
+            v4.handle = outRep.handle;  v4.gpu_va = OUT_VA;  v4.size = 65536ULL; v4.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE;
+
+            if (ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m1, sizeof(m1), &shMap, sizeof(shMap), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m2, sizeof(m2), &descMap, sizeof(descMap), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m3, sizeof(m3), &outMap, sizeof(outMap), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v1, sizeof(v1), &vr, sizeof(vr), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v2, sizeof(v2), &vr, sizeof(vr), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v3, sizeof(v3), &vr, sizeof(vr), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v4, sizeof(v4), &vr, sizeof(vr), &br)) {
+
+                volatile uint64_t *shCpu = (volatile uint64_t *)(uintptr_t)shMap.cpu_va;
+                for (unsigned i = 0; i < 7u; ++i) shCpu[i] = g_o1g_valhall_compute_verify_1d[i];
+
+                uint32_t spd[8], tsd[8];
+                o1g_v13_pack_spd_compute(spd, SH_VA, (uint16_t)O1G_V13_PRELOAD_GLOBAL_ID_X, O1G_V13_REG_ALLOC_64_PER_THREAD);
+                o1g_v13_pack_tsd_empty(tsd);
+
+                volatile uint32_t *descCpu = (volatile uint32_t *)(uintptr_t)descMap.cpu_va;
+                for (unsigned i = 0; i < 8u; ++i) descCpu[i]      = spd[i]; /* DESC_VA + 0x00 */
+                for (unsigned i = 0; i < 8u; ++i) descCpu[16u + i] = tsd[i]; /* DESC_VA + 0x40 */
+                volatile uint64_t *fauCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x80ULL);
+                fauCpu[0] = OUT_VA; /* u0 = out_base_gpu_va */
+
+                volatile uint32_t *outCpu = (volatile uint32_t *)(uintptr_t)outMap.cpu_va;
+                for (uint32_t i = 0; i < NUM_ELEMS; ++i) outCpu[i] = 0xBAADF00DU;
+
+                uint64_t csLocal[O1G_V13_COMPUTE_DISPATCH_QWORDS];
+                uint32_t csN = o1g_v13_emit_compute_dispatch(
+                    csLocal,
+                    0ULL,                 /* SRT */
+                    DESC_VA + 0x80ULL,    /* FAU */
+                    1u,                   /* 1x 64-bit FAU slot */
+                    DESC_VA + 0x00ULL,    /* SPD */
+                    DESC_VA + 0x40ULL,    /* TSD */
+                    64u, 1u, 1u,          /* WG = 64x1x1 */
+                    64u, 1u, 1u,          /* JOB = 64x1x1 => 4096 threads */
+                    1u, O1G_V13_TASK_AXIS_X);
+                volatile uint64_t *csCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x1000ULL);
+                for (uint32_t i = 0; i < csN; ++i) csCpu[i] = csLocal[i];
+                u_dsb_oshst();
+
+                XringMaliAbiBoCpuSync sy = { shRep.handle, 0ULL, 4096ULL, XRING_MALI_SYNC_TO_DEVICE, 0u };
+                (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_SYNC, &sy, sizeof(sy), NULL, 0, &br);
+
+                XringMaliAbiGroupSubmit sub;
+                XringMaliAbiGroupSubmitReply srep;
+                u_zero(&sub, sizeof(sub)); u_zero(&srep, sizeof(srep));
+                sub.group_id     = grpRep.base.group_id;
+                sub.stream_addr  = CS_VA;
+                sub.stream_size  = csN * 8u;
+                sub.subqueue_idx = 0u;
+                sub.flags        = XRING_MALI_SUBMIT_FLAG_WAIT_SYNC;
+
+                uint64_t t0 = qpc_us(qpcFreq);
+                BOOL subOk = ioctl_call(h, IOCTL_O1GPU_GROUP_SUBMIT, &sub, sizeof(sub), &srep, sizeof(srep), &br);
+                execUs = qpc_us(qpcFreq) - t0;
+                u_dmb_osh();
+                (void)ioctl_call(h, IOCTL_O1GPU_GET_DIAG, NULL, 0, &diagE, sizeof(diagE), &br);
+
+                if (subOk) {
+                    for (uint32_t i = 0; i < NUM_ELEMS; ++i) {
+                        uint32_t exp = i * 3u + 0x13370000u;
+                        uint32_t got = outCpu[i];
+                        if (got != exp) {
+                            if (mismatches == 0u) { firstBadIdx = i; firstBadGot = got; firstBadExp = exp; }
+                            mismatches++;
+                        }
+                    }
+                    okE = (mismatches == 0u && diagE.gpu_faultstatus == 0u &&
+                           diagE.last_cs_fault == 0u && diagE.last_cs_fatal == 0u);
+                }
+            }
+
+            XringMaliAbiVmUnmap u1 = { SH_VA, 4096ULL }, u2 = { DESC_VA, 4096ULL }, u3 = { CS_VA, 4096ULL }, u4 = { OUT_VA, 65536ULL };
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u1, sizeof(u1), NULL, 0, &br);
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u2, sizeof(u2), NULL, 0, &br);
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u3, sizeof(u3), NULL, 0, &br);
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u4, sizeof(u4), NULL, 0, &br);
+            if (shMap.cpu_va)   { O1GPU_BO_CPU_UNMAP cu = { shRep.handle, shMap.cpu_va, shMap.token, 0u };       (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+            if (descMap.cpu_va) { O1GPU_BO_CPU_UNMAP cu = { descRep.handle, descMap.cpu_va, descMap.token, 0u }; (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+            if (outMap.cpu_va)  { O1GPU_BO_CPU_UNMAP cu = { outRep.handle, outMap.cpu_va, outMap.token, 0u };    (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+            if (shRep.handle)   { XringMaliAbiBoFree fb = { shRep.handle };   (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+            if (descRep.handle) { XringMaliAbiBoFree fb = { descRep.handle }; (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+            if (outRep.handle)  { XringMaliAbiBoFree fb = { outRep.handle };  (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+        }
+        out_str("[9/10] TEST_E (16-Core Valhall RUN_COMPUTE 4096t): ");
+        out_str(okE ? "PASS" : "FAIL");
+        out_str(" us="); out_u64(execUs);
+        out_str(" mism="); out_u64(mismatches);
+        out_str(" sh_peak=0x"); out_hex(diagE.shader_ready_peak, 8);
+        out_str(" flt=0x"); out_hex(diagE.last_cs_fault | diagE.last_cs_fatal | diagE.gpu_faultstatus, 8);
+        if (mismatches) {
+            out_str(" bad["); out_u64(firstBadIdx);
+            out_str("]=0x"); out_hex(firstBadGot, 8);
+            out_str("/exp=0x"); out_hex(firstBadExp, 8);
+        }
+        out_str("\r\n");
+        if (!okE) goto cleanup;
+    }
+
+    /* 10. Test F: 16-Core Hardware 2D Image Render (1024x1024 = 1M pixels / 4 MiB) + BMP Export */
+    {
+        const uint64_t SH_VA   = 0x0000000010300000ULL;
+        const uint64_t DESC_VA = 0x0000000010310000ULL;
+        const uint64_t CS_VA   = 0x0000000010320000ULL;
+        const uint64_t FB_VA   = 0x0000000020000000ULL;
+        const uint32_t W = 1024u, H = 1024u;
+        const uint64_t FB_SZ = (uint64_t)W * (uint64_t)H * 4ULL; /* 4 MiB */
+
+        XringMaliAbiBoAlloc areqSm = { 65536ULL, XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+        XringMaliAbiBoAlloc areqFb = { FB_SZ,    XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+        XringMaliAbiBoAllocReply shRep, descRep, fbRep;
+        O1GPU_BO_CPU_MAP_REPLY shMap, descMap, fbMap;
+        u_zero(&shRep, sizeof(shRep)); u_zero(&descRep, sizeof(descRep)); u_zero(&fbRep, sizeof(fbRep));
+        u_zero(&shMap, sizeof(shMap)); u_zero(&descMap, sizeof(descMap)); u_zero(&fbMap, sizeof(fbMap));
+
+        int okF = 0;
+        uint32_t mismatches = 0u;
+        uint64_t execUs = 0ULL;
+        O1GPU_DIAG diagF;
+        u_zero(&diagF, sizeof(diagF));
+
+        if (ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqSm, sizeof(areqSm), &shRep, sizeof(shRep), &br) &&
+            ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqSm, sizeof(areqSm), &descRep, sizeof(descRep), &br) &&
+            ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqFb, sizeof(areqFb), &fbRep, sizeof(fbRep), &br)) {
+            XringMaliAbiBoCpuMap m1 = { shRep.handle }, m2 = { descRep.handle }, m3 = { fbRep.handle };
+            XringMaliAbiVmMap v1, v2, v3, v4;
+            XringMaliAbiVmMapReply vr;
+            u_zero(&v1, sizeof(v1)); u_zero(&v2, sizeof(v2)); u_zero(&v3, sizeof(v3)); u_zero(&v4, sizeof(v4));
+            v1.handle = shRep.handle;   v1.gpu_va = SH_VA;   v1.size = 4096ULL; v1.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_EXEC;
+            v2.handle = descRep.handle; v2.gpu_va = DESC_VA; v2.size = 4096ULL; v2.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE | XRING_MALI_VM_FLAG_NON_CACHEABLE;
+            v3.handle = descRep.handle; v3.gpu_va = CS_VA;   v3.size = 4096ULL; v3.bo_offset = 4096ULL; v3.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_NON_CACHEABLE;
+            v4.handle = fbRep.handle;   v4.gpu_va = FB_VA;   v4.size = FB_SZ;   v4.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE;
+
+            if (ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m1, sizeof(m1), &shMap, sizeof(shMap), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m2, sizeof(m2), &descMap, sizeof(descMap), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m3, sizeof(m3), &fbMap, sizeof(fbMap), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v1, sizeof(v1), &vr, sizeof(vr), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v2, sizeof(v2), &vr, sizeof(vr), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v3, sizeof(v3), &vr, sizeof(vr), &br) &&
+                ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v4, sizeof(v4), &vr, sizeof(vr), &br)) {
+
+                volatile uint64_t *shCpu = (volatile uint64_t *)(uintptr_t)shMap.cpu_va;
+                for (unsigned i = 0; i < 16u; ++i) shCpu[i] = g_o1g_valhall_render_2d_bgra[i];
+
+                uint32_t spd[8], tsd[8];
+                o1g_v13_pack_spd_compute(
+                    spd, SH_VA,
+                    (uint16_t)(O1G_V13_PRELOAD_GLOBAL_ID_X | O1G_V13_PRELOAD_GLOBAL_ID_Y),
+                    O1G_V13_REG_ALLOC_64_PER_THREAD);
+                o1g_v13_pack_tsd_empty(tsd);
+
+                volatile uint32_t *descCpu = (volatile uint32_t *)(uintptr_t)descMap.cpu_va;
+                for (unsigned i = 0; i < 8u; ++i) descCpu[i]      = spd[i];
+                for (unsigned i = 0; i < 8u; ++i) descCpu[16u + i] = tsd[i];
+                volatile uint64_t *fauCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x80ULL);
+                fauCpu[0] = FB_VA;          /* u0 = fb_base_gpu_va */
+                fauCpu[1] = (uint64_t)W;    /* u1 = width (1024) */
+
+                uint64_t csLocal[O1G_V13_COMPUTE_DISPATCH_QWORDS];
+                uint32_t csN = o1g_v13_emit_compute_dispatch(
+                    csLocal,
+                    0ULL,
+                    DESC_VA + 0x80ULL,
+                    2u,                     /* 2x 64-bit FAU slots */
+                    DESC_VA + 0x00ULL,
+                    DESC_VA + 0x40ULL,
+                    8u, 8u, 1u,             /* WG = 8x8x1 */
+                    W / 8u, H / 8u, 1u,     /* JOB = 128x128x1 => 1,048,576 pixels */
+                    8u, O1G_V13_TASK_AXIS_Y);
+                volatile uint64_t *csCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x1000ULL);
+                for (uint32_t i = 0; i < csN; ++i) csCpu[i] = csLocal[i];
+                u_dsb_oshst();
+
+                XringMaliAbiBoCpuSync sy = { shRep.handle, 0ULL, 4096ULL, XRING_MALI_SYNC_TO_DEVICE, 0u };
+                (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_SYNC, &sy, sizeof(sy), NULL, 0, &br);
+
+                XringMaliAbiGroupSubmit sub;
+                XringMaliAbiGroupSubmitReply srep;
+                u_zero(&sub, sizeof(sub)); u_zero(&srep, sizeof(srep));
+                sub.group_id     = grpRep.base.group_id;
+                sub.stream_addr  = CS_VA;
+                sub.stream_size  = csN * 8u;
+                sub.subqueue_idx = 0u;
+                sub.flags        = XRING_MALI_SUBMIT_FLAG_WAIT_SYNC;
+
+                uint64_t t0 = qpc_us(qpcFreq);
+                BOOL subOk = ioctl_call(h, IOCTL_O1GPU_GROUP_SUBMIT, &sub, sizeof(sub), &srep, sizeof(srep), &br);
+                execUs = qpc_us(qpcFreq) - t0;
+                u_dmb_osh();
+                (void)ioctl_call(h, IOCTL_O1GPU_GET_DIAG, NULL, 0, &diagF, sizeof(diagF), &br);
+
+                if (subOk) {
+                    const uint32_t *fb = (const uint32_t *)(uintptr_t)fbMap.cpu_va;
+                    for (uint32_t y = 0; y < H; y += 64u) {
+                        for (uint32_t x = 0; x < W; x += 64u) {
+                            uint32_t exp = 0xFF000000u | ((x & 0xFFu) << 16) | ((y & 0xFFu) << 8) | ((x ^ y) & 0xFFu);
+                            if (fb[(size_t)y * W + x] != exp) mismatches++;
+                        }
+                    }
+                    okF = (mismatches == 0u && diagF.gpu_faultstatus == 0u &&
+                           diagF.last_cs_fault == 0u && diagF.last_cs_fatal == 0u);
+                    if (okF) {
+                        write_bmp_256x256(L"C:\\Windows\\O1Drivers\\o1gpu_render_256x256.bmp", fb, W);
+                    }
+                }
+            }
+
+            XringMaliAbiVmUnmap u1 = { SH_VA, 4096ULL }, u2 = { DESC_VA, 4096ULL }, u3 = { CS_VA, 4096ULL }, u4 = { FB_VA, FB_SZ };
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u1, sizeof(u1), NULL, 0, &br);
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u2, sizeof(u2), NULL, 0, &br);
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u3, sizeof(u3), NULL, 0, &br);
+            (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u4, sizeof(u4), NULL, 0, &br);
+            if (shMap.cpu_va)   { O1GPU_BO_CPU_UNMAP cu = { shRep.handle, shMap.cpu_va, shMap.token, 0u };       (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+            if (descMap.cpu_va) { O1GPU_BO_CPU_UNMAP cu = { descRep.handle, descMap.cpu_va, descMap.token, 0u }; (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+            if (fbMap.cpu_va)   { O1GPU_BO_CPU_UNMAP cu = { fbRep.handle, fbMap.cpu_va, fbMap.token, 0u };       (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+            if (shRep.handle)   { XringMaliAbiBoFree fb = { shRep.handle };   (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+            if (descRep.handle) { XringMaliAbiBoFree fb = { descRep.handle }; (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+            if (fbRep.handle)   { XringMaliAbiBoFree fb = { fbRep.handle };   (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+        }
+        uint64_t mbps = (execUs > 0ULL) ? ((FB_SZ * 1000000ULL) / (execUs * 1024ULL * 1024ULL)) : 0ULL;
+        out_str("[10/10] TEST_F (16-Core 1024x1024 BGRA8 Render+BMP): ");
+        out_str(okF ? "PASS" : "FAIL");
+        out_str(" us="); out_u64(execUs);
+        out_str(" MB/s="); out_u64(mbps);
+        out_str(" mism="); out_u64(mismatches);
+        out_str(" sh_peak=0x"); out_hex(diagF.shader_ready_peak, 8);
+        out_str("\r\n");
+        if (!okF) goto cleanup;
     }
 
     rc = 0;
@@ -600,6 +880,7 @@ cleanup:
         out_str(" sub="); out_u64(st.submissions);
         out_str(" comp="); out_u64(st.completions);
         out_str(" faults="); out_u64(st.faults);
+        out_str(" wddm_vidsch_sub="); out_u64(h->wddmSubmitCount);
         out_str("\r\n");
         if (st.faults != 0ULL) rc = 2;
     }
@@ -608,24 +889,397 @@ cleanup:
     return rc;
 }
 
+/* Sustained real 16-core Immortalis-G925 MC16 GPU stress routed through WDDM VidSch
+ * (alternates Node 0 = 3D and Node 2 = Compute so Task Manager GPU graphs light up!) */
+static int run_gpu_stress(O1GPU_BRIDGE *h, const XringMaliAbiDeviceInfo *dev, LONGLONG qpcFreq, uint32_t seconds) {
+    const uint64_t SH_VA   = 0x0000000010500000ULL;
+    const uint64_t DESC_VA = 0x0000000010510000ULL;
+    const uint64_t CS_VA   = 0x0000000010520000ULL;
+    const uint64_t FB_VA   = 0x0000000024000000ULL;
+    const uint32_t W = 1024u, H = 1024u;
+    const uint64_t FB_SZ = (uint64_t)W * (uint64_t)H * 4ULL; /* 4 MiB */
+    const uint32_t BATCH_REPS = 1u; /* 1M px per submit (full 18-qword SR reload, zero CS_FAULT) */
+
+    if (seconds == 0u) seconds = 10u;
+    if (seconds > 120u) seconds = 120u;
+
+    out_str("\r\n--- Immortalis-G925 MC16 Sustained WDDM VidSch Stress (");
+    out_u64(seconds);
+    out_str("s, 3D + Compute) ---\r\n");
+    out_str("Open Task Manager -> Performance -> GPU to watch live 3D & Compute utilization!\r\n");
+
+    XringMaliAbiBoAlloc areqSm = { 65536ULL, XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+    XringMaliAbiBoAlloc areqFb = { FB_SZ,    XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+    XringMaliAbiBoAllocReply shRep, descRep, fbRep;
+    O1GPU_BO_CPU_MAP_REPLY shMap, descMap, fbMap;
+    O1GPU_GROUP_CREATE_REPLY grpRep;
+    u_zero(&shRep, sizeof(shRep)); u_zero(&descRep, sizeof(descRep)); u_zero(&fbRep, sizeof(fbRep));
+    u_zero(&shMap, sizeof(shMap)); u_zero(&descMap, sizeof(descMap)); u_zero(&fbMap, sizeof(fbMap));
+    u_zero(&grpRep, sizeof(grpRep));
+
+    DWORD br = 0;
+    int rc = 1;
+    if (!ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqSm, sizeof(areqSm), &shRep, sizeof(shRep), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqSm, sizeof(areqSm), &descRep, sizeof(descRep), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqFb, sizeof(areqFb), &fbRep, sizeof(fbRep), &br)) {
+        out_str("FAIL: stress BO_ALLOC\r\n"); goto done;
+    }
+
+    XringMaliAbiBoCpuMap m1 = { shRep.handle }, m2 = { descRep.handle }, m3 = { fbRep.handle };
+    XringMaliAbiVmMap v1, v2, v3, v4;
+    XringMaliAbiVmMapReply vr;
+    u_zero(&v1, sizeof(v1)); u_zero(&v2, sizeof(v2)); u_zero(&v3, sizeof(v3)); u_zero(&v4, sizeof(v4));
+    v1.handle = shRep.handle;   v1.gpu_va = SH_VA;   v1.size = 4096ULL; v1.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_EXEC;
+    v2.handle = descRep.handle; v2.gpu_va = DESC_VA; v2.size = 4096ULL; v2.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE | XRING_MALI_VM_FLAG_NON_CACHEABLE;
+    v3.handle = descRep.handle; v3.gpu_va = CS_VA;   v3.size = 4096ULL; v3.bo_offset = 4096ULL; v3.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_NON_CACHEABLE;
+    v4.handle = fbRep.handle;   v4.gpu_va = FB_VA;   v4.size = FB_SZ;   v4.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE;
+
+    if (!ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m1, sizeof(m1), &shMap, sizeof(shMap), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m2, sizeof(m2), &descMap, sizeof(descMap), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m3, sizeof(m3), &fbMap, sizeof(fbMap), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v1, sizeof(v1), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v2, sizeof(v2), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v3, sizeof(v3), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v4, sizeof(v4), &vr, sizeof(vr), &br)) {
+        out_str("FAIL: stress MAP\r\n"); goto done;
+    }
+
+    XringMaliAbiGroupCreate greq;
+    u_zero(&greq, sizeof(greq));
+    greq.subqueue_count     = 1u;
+    greq.priority           = 4u;
+    greq.compute_core_mask  = dev->shader_present;
+    greq.fragment_core_mask = dev->shader_present;
+    greq.tiler_core_mask    = dev->tiler_present;
+    greq.max_compute_cores  = 16u;
+    greq.max_fragment_cores = 16u;
+    greq.max_tiler_cores    = 1u;
+    greq.ring_bytes         = 65536u;
+    if (!ioctl_call(h, IOCTL_O1GPU_GROUP_CREATE, &greq, sizeof(greq), &grpRep, sizeof(grpRep), &br) || grpRep.base.group_id == 0) {
+        out_str("FAIL: stress GROUP_CREATE\r\n"); goto done;
+    }
+
+    volatile uint64_t *shCpu = (volatile uint64_t *)(uintptr_t)shMap.cpu_va;
+    for (unsigned i = 0; i < 16u; ++i) shCpu[i] = g_o1g_valhall_render_2d_bgra[i];
+
+    uint32_t spd[8], tsd[8];
+    o1g_v13_pack_spd_compute(
+        spd, SH_VA,
+        (uint16_t)(O1G_V13_PRELOAD_GLOBAL_ID_X | O1G_V13_PRELOAD_GLOBAL_ID_Y),
+        O1G_V13_REG_ALLOC_64_PER_THREAD);
+    o1g_v13_pack_tsd_empty(tsd);
+
+    volatile uint32_t *descCpu = (volatile uint32_t *)(uintptr_t)descMap.cpu_va;
+    for (unsigned i = 0; i < 8u; ++i) descCpu[i] = spd[i];
+    for (unsigned i = 0; i < 8u; ++i) descCpu[16u + i] = tsd[i];
+    volatile uint64_t *fauCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x80ULL);
+    fauCpu[0] = FB_VA;
+    fauCpu[1] = (uint64_t)W;
+
+    volatile uint64_t *csCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x1000ULL);
+    uint64_t csLocal[O1G_V13_COMPUTE_DISPATCH_QWORDS];
+    uint32_t csN = o1g_v13_emit_compute_dispatch(
+        csLocal, 0ULL, DESC_VA + 0x80ULL, 2u, DESC_VA + 0x00ULL, DESC_VA + 0x40ULL,
+        8u, 8u, 1u, W / 8u, H / 8u, 1u, 8u, O1G_V13_TASK_AXIS_Y);
+    /* Emit full verified 18-qword Mali v13 compute dispatch (SR[0..39] + REQ_RESOURCE + RUN_COMPUTE + WAIT) */
+    uint32_t totalQwords = 0u;
+    for (uint32_t i = 0u; i < csN; ++i) csCpu[totalQwords++] = csLocal[i];
+    u_dsb_oshst();
+
+    XringMaliAbiBoCpuSync sy1 = { shRep.handle, 0ULL, 4096ULL, XRING_MALI_SYNC_TO_DEVICE, 0u };
+    XringMaliAbiBoCpuSync sy2 = { descRep.handle, 0ULL, 8192ULL, XRING_MALI_SYNC_TO_DEVICE, 0u };
+    (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_SYNC, &sy1, sizeof(sy1), NULL, 0, &br);
+    (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_SYNC, &sy2, sizeof(sy2), NULL, 0, &br);
+
+    uint64_t tStart = qpc_us(qpcFreq);
+    uint64_t tEnd   = tStart + (uint64_t)seconds * 1000000ULL;
+    uint64_t tNext  = tStart + 1000000ULL;
+    uint64_t subCnt = 0ULL, secSub = 0ULL;
+    uint32_t secIdx = 0u;
+
+    while (qpc_us(qpcFreq) < tEnd) {
+        XringMaliAbiGroupSubmit sub;
+        XringMaliAbiGroupSubmitReply srep;
+        u_zero(&sub, sizeof(sub)); u_zero(&srep, sizeof(srep));
+        sub.group_id     = grpRep.base.group_id;
+        sub.stream_addr  = CS_VA;
+        sub.stream_size  = totalQwords * 8u;
+        sub.subqueue_idx = 0u;
+        sub.flags        = XRING_MALI_SUBMIT_FLAG_WAIT_SYNC;
+
+        /* Alternate Node 0 (3D) and Node 2 (Compute) so both Task Manager graphs activate */
+        h->defaultNode = ((subCnt & 1ULL) == 0ULL) ? O1GPU_WDDM_NODE_3D : O1GPU_WDDM_NODE_COMPUTE;
+        if (!ioctl_call(h, IOCTL_O1GPU_GROUP_SUBMIT, &sub, sizeof(sub), &srep, sizeof(srep), &br)) {
+            out_str("FAIL: stress submit failed sub="); out_u64(subCnt);
+            out_str(" vidsch="); out_u64(h->wddmSubmitCount);
+            out_str(" lastSubSt=0x"); out_hex((uint32_t)h->lastSubmitStatus, 8u);
+            out_str("\r\n");
+            goto done;
+        }
+        subCnt++;
+        secSub++;
+
+        uint64_t now = qpc_us(qpcFreq);
+        if (now >= tNext) {
+            secIdx++;
+            uint64_t mpix = secSub * BATCH_REPS;
+            out_str("  ["); out_u64(secIdx); out_str("s] submits/s="); out_u64(secSub);
+            out_str(" MPix/s="); out_u64(mpix);
+            out_str(" GB/s="); out_u64((mpix * 4ULL) / 1024ULL);
+            out_str(" vidsch_total="); out_u64(h->wddmSubmitCount);
+            out_str("\r\n");
+            secSub = 0ULL;
+            tNext = now + 1000000ULL;
+        }
+    }
+
+    u_dmb_osh();
+    const uint32_t *fb = (const uint32_t *)(uintptr_t)fbMap.cpu_va;
+    uint32_t mism = 0u;
+    for (uint32_t y = 0; y < H; y += 128u) {
+        for (uint32_t x = 0; x < W; x += 128u) {
+            uint32_t exp = 0xFF000000u | ((x & 0xFFu) << 16) | ((y & 0xFFu) << 8) | ((x ^ y) & 0xFFu);
+            if (fb[(size_t)y * W + x] != exp) mism++;
+        }
+    }
+    O1GPU_DIAG diag;
+    u_zero(&diag, sizeof(diag));
+    (void)ioctl_call(h, IOCTL_O1GPU_GET_DIAG, NULL, 0, &diag, sizeof(diag), &br);
+    uint64_t totalUs = qpc_us(qpcFreq) - tStart;
+    out_str("STRESS_DONE submits="); out_u64(subCnt);
+    out_str(" vidsch="); out_u64(h->wddmSubmitCount);
+    out_str(" ms="); out_u64(totalUs / 1000ULL);
+    out_str(" mism="); out_u64(mism);
+    out_str(" flt=0x"); out_hex(diag.gpu_faultstatus | diag.last_cs_fault | diag.last_cs_fatal, 8);
+    out_str("\r\n");
+    rc = (mism == 0u && diag.gpu_faultstatus == 0u && diag.last_cs_fault == 0u && diag.last_cs_fatal == 0u) ? 0 : 2;
+
+done:
+    if (grpRep.base.group_id) { XringMaliAbiGroupDestroy gd = { grpRep.base.group_id }; (void)ioctl_call(h, IOCTL_O1GPU_GROUP_DESTROY, &gd, sizeof(gd), NULL, 0, &br); }
+    { XringMaliAbiVmUnmap u1 = { SH_VA, 4096ULL }, u2 = { DESC_VA, 4096ULL }, u3 = { CS_VA, 4096ULL }, u4 = { FB_VA, FB_SZ };
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u1, sizeof(u1), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u2, sizeof(u2), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u3, sizeof(u3), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u4, sizeof(u4), NULL, 0, &br); }
+    if (shMap.cpu_va)   { O1GPU_BO_CPU_UNMAP cu = { shRep.handle, shMap.cpu_va, shMap.token, 0u };       (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+    if (descMap.cpu_va) { O1GPU_BO_CPU_UNMAP cu = { descRep.handle, descMap.cpu_va, descMap.token, 0u }; (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+    if (fbMap.cpu_va)   { O1GPU_BO_CPU_UNMAP cu = { fbRep.handle, fbMap.cpu_va, fbMap.token, 0u };       (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &cu, sizeof(cu), NULL, 0, &br); }
+    if (shRep.handle)   { XringMaliAbiBoFree fb = { shRep.handle };   (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+    if (descRep.handle) { XringMaliAbiBoFree fb = { descRep.handle }; (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+    if (fbRep.handle)   { XringMaliAbiBoFree fb = { fbRep.handle };   (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &fb, sizeof(fb), NULL, 0, &br); }
+    return rc;
+}
+
+/* Native Win32 live hardware-rendered demo window (dynamically loads user32/gdi32, zero CRT/SDK deps) */
+typedef intptr_t (*PFN_WNDPROC)(void *, uint32_t, uintptr_t, intptr_t);
+typedef struct _O1D_WNDCLASSEXA {
+    uint32_t cbSize, style;
+    PFN_WNDPROC lpfnWndProc;
+    int32_t cbClsExtra, cbWndExtra;
+    void *hInstance, *hIcon, *hCursor, *hbrBackground;
+    const char *lpszMenuName, *lpszClassName;
+    void *hIconSm;
+} O1D_WNDCLASSEXA;
+typedef struct _O1D_MSG { void *hwnd; uint32_t msg; uint32_t pad0; uintptr_t wp; intptr_t lp; uint32_t time; int32_t x, y; uint32_t pad1; } O1D_MSG;
+typedef struct _O1D_BMIH { uint32_t sz; int32_t w, h; uint16_t pl, bpp; uint32_t comp, imgSz; int32_t xppm, yppm; uint32_t clrUsed, clrImp; } O1D_BMIH;
+
+static volatile int g_demoQuit = 0;
+static intptr_t (*g_pfnDefWndProcA)(void *, uint32_t, uintptr_t, intptr_t) = NULL;
+static void (*g_pfnPostQuit)(int) = NULL;
+
+static intptr_t o1d_demo_wndproc(void *hwnd, uint32_t msg, uintptr_t wp, intptr_t lp) {
+    if (msg == 0x0002U /* WM_DESTROY */ || msg == 0x0010U /* WM_CLOSE */ || (msg == 0x0100U /* WM_KEYDOWN */ && wp == 0x1BU /* VK_ESCAPE */)) {
+        g_demoQuit = 1;
+        if (g_pfnPostQuit) g_pfnPostQuit(0);
+        return 0;
+    }
+    return g_pfnDefWndProcA ? g_pfnDefWndProcA(hwnd, msg, wp, lp) : 0;
+}
+
+static int run_gpu_demo_window(O1GPU_BRIDGE *h, const XringMaliAbiDeviceInfo *dev, LONGLONG qpcFreq) {
+    O1B_HMODULE hU32 = LoadLibraryA("user32.dll");
+    O1B_HMODULE hGdi = LoadLibraryA("gdi32.dll");
+    if (!hU32 || !hGdi) { out_str("FAIL: LoadLibrary user32/gdi32\r\n"); return 1; }
+
+    uint16_t (*pRegClass)(const O1D_WNDCLASSEXA *) = (void *)GetProcAddress(hU32, "RegisterClassExA");
+    void *(*pCreateWin)(uint32_t, const char *, const char *, uint32_t, int, int, int, int, void *, void *, void *, void *) = (void *)GetProcAddress(hU32, "CreateWindowExA");
+    int (*pShowWin)(void *, int) = (void *)GetProcAddress(hU32, "ShowWindow");
+    int (*pPeekMsg)(O1D_MSG *, void *, uint32_t, uint32_t, uint32_t) = (void *)GetProcAddress(hU32, "PeekMessageA");
+    int (*pTransMsg)(const O1D_MSG *) = (void *)GetProcAddress(hU32, "TranslateMessage");
+    intptr_t (*pDispMsg)(const O1D_MSG *) = (void *)GetProcAddress(hU32, "DispatchMessageA");
+    void *(*pGetDC)(void *) = (void *)GetProcAddress(hU32, "GetDC");
+    int (*pRelDC)(void *, void *) = (void *)GetProcAddress(hU32, "ReleaseDC");
+    int (*pDestroyWin)(void *) = (void *)GetProcAddress(hU32, "DestroyWindow");
+    int (*pStretch)(void *, int, int, int, int, int, int, int, int, const void *, const void *, uint32_t, uint32_t) = (void *)GetProcAddress(hGdi, "StretchDIBits");
+    g_pfnDefWndProcA = (void *)GetProcAddress(hU32, "DefWindowProcA");
+    g_pfnPostQuit    = (void *)GetProcAddress(hU32, "PostQuitMessage");
+    if (!pRegClass || !pCreateWin || !pShowWin || !pPeekMsg || !pGetDC || !pStretch) {
+        out_str("FAIL: user32/gdi32 proc lookup\r\n"); return 1;
+    }
+
+    const uint64_t SH_VA = 0x10600000ULL, DESC_VA = 0x10610000ULL, CS_VA = 0x10620000ULL, FB_VA = 0x26000000ULL;
+    const uint32_t W = 512u, H = 512u;
+    const uint64_t FB_SZ = (uint64_t)W * (uint64_t)H * 4ULL * 2ULL; /* 2 MiB (scroll window for live animation) */
+    XringMaliAbiBoAlloc areqSm = { 65536ULL, XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+    XringMaliAbiBoAlloc areqFb = { FB_SZ,    XRING_MALI_BO_FLAG_WRITE_COMBINE | XRING_MALI_BO_FLAG_CONTIGUOUS, 12u };
+    XringMaliAbiBoAllocReply shRep, descRep, fbRep;
+    O1GPU_BO_CPU_MAP_REPLY shMap, descMap, fbMap;
+    O1GPU_GROUP_CREATE_REPLY grpRep;
+    u_zero(&shRep, sizeof(shRep)); u_zero(&descRep, sizeof(descRep)); u_zero(&fbRep, sizeof(fbRep));
+    u_zero(&shMap, sizeof(shMap)); u_zero(&descMap, sizeof(descMap)); u_zero(&fbMap, sizeof(fbMap));
+    u_zero(&grpRep, sizeof(grpRep));
+    DWORD br = 0;
+
+    if (!ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqSm, sizeof(areqSm), &shRep, sizeof(shRep), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqSm, sizeof(areqSm), &descRep, sizeof(descRep), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_ALLOC, &areqFb, sizeof(areqFb), &fbRep, sizeof(fbRep), &br)) {
+        out_str("FAIL: demo BO_ALLOC\r\n"); return 1;
+    }
+    XringMaliAbiBoCpuMap m1 = { shRep.handle }, m2 = { descRep.handle }, m3 = { fbRep.handle };
+    XringMaliAbiVmMap v1 = { shRep.handle, SH_VA, 4096ULL, 0ULL, XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_EXEC, 0u };
+    XringMaliAbiVmMap v2 = { descRep.handle, DESC_VA, 4096ULL, 0ULL, XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE | XRING_MALI_VM_FLAG_NON_CACHEABLE, 0u };
+    XringMaliAbiVmMap v3 = { descRep.handle, CS_VA, 4096ULL, 4096ULL, XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_NON_CACHEABLE, 0u };
+    XringMaliAbiVmMap v4 = { fbRep.handle, FB_VA, FB_SZ, 0ULL, XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE, 0u };
+    XringMaliAbiVmMapReply vr;
+    XringMaliAbiGroupCreate greq; u_zero(&greq, sizeof(greq));
+    greq.subqueue_count = 1u; greq.priority = 4u;
+    greq.compute_core_mask = dev->shader_present; greq.fragment_core_mask = dev->shader_present; greq.tiler_core_mask = dev->tiler_present;
+    greq.max_compute_cores = 16u; greq.max_fragment_cores = 16u; greq.max_tiler_cores = 1u; greq.ring_bytes = 65536u;
+
+    if (!ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m1, sizeof(m1), &shMap, sizeof(shMap), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m2, sizeof(m2), &descMap, sizeof(descMap), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_BO_CPU_MAP, &m3, sizeof(m3), &fbMap, sizeof(fbMap), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v1, sizeof(v1), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v2, sizeof(v2), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v3, sizeof(v3), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_VM_MAP, &v4, sizeof(v4), &vr, sizeof(vr), &br) ||
+        !ioctl_call(h, IOCTL_O1GPU_GROUP_CREATE, &greq, sizeof(greq), &grpRep, sizeof(grpRep), &br)) {
+        out_str("FAIL: demo setup\r\n"); return 1;
+    }
+
+    volatile uint64_t *shCpu = (volatile uint64_t *)(uintptr_t)shMap.cpu_va;
+    for (unsigned i = 0; i < 16u; ++i) shCpu[i] = g_o1g_valhall_render_2d_bgra[i];
+    uint32_t spd[8], tsd[8];
+    o1g_v13_pack_spd_compute(spd, SH_VA, (uint16_t)(O1G_V13_PRELOAD_GLOBAL_ID_X | O1G_V13_PRELOAD_GLOBAL_ID_Y), O1G_V13_REG_ALLOC_64_PER_THREAD);
+    o1g_v13_pack_tsd_empty(tsd);
+    volatile uint32_t *descCpu = (volatile uint32_t *)(uintptr_t)descMap.cpu_va;
+    for (unsigned i = 0; i < 8u; ++i) descCpu[i] = spd[i];
+    for (unsigned i = 0; i < 8u; ++i) descCpu[16u + i] = tsd[i];
+    volatile uint64_t *fauCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x80ULL);
+    fauCpu[0] = FB_VA; fauCpu[1] = (uint64_t)W;
+    volatile uint64_t *csCpu = (volatile uint64_t *)(uintptr_t)(descMap.cpu_va + 0x1000ULL);
+    uint64_t csLocal[O1G_V13_COMPUTE_DISPATCH_QWORDS];
+    uint32_t csN = o1g_v13_emit_compute_dispatch(csLocal, 0ULL, DESC_VA + 0x80ULL, 2u, DESC_VA, DESC_VA + 0x40ULL,
+                                                 8u, 8u, 1u, W / 8u, H / 8u, 1u, 8u, O1G_V13_TASK_AXIS_Y);
+    for (uint32_t i = 0; i < csN; ++i) csCpu[i] = csLocal[i];
+    u_dsb_oshst();
+    XringMaliAbiBoCpuSync sy = { shRep.handle, 0ULL, 4096ULL, XRING_MALI_SYNC_TO_DEVICE, 0u };
+    (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_SYNC, &sy, sizeof(sy), NULL, 0, &br);
+
+    O1D_WNDCLASSEXA wc; u_zero(&wc, sizeof(wc));
+    wc.cbSize = (uint32_t)sizeof(wc);
+    wc.lpfnWndProc = o1d_demo_wndproc;
+    wc.lpszClassName = "O1GpuLiveDemoCls";
+    pRegClass(&wc);
+    void *hwnd = pCreateWin(0U, "O1GpuLiveDemoCls", "Immortalis-G925 MC16 Live HW Render (WDDM Node 0 3D - ESC to quit)",
+                            0x10CF0000U /* WS_OVERLAPPEDWINDOW|WS_VISIBLE */, 120, 80, 768, 768, NULL, NULL, NULL, NULL);
+    pShowWin(hwnd, 5);
+    void *hdc = pGetDC(hwnd);
+
+    O1D_BMIH bmi; u_zero(&bmi, sizeof(bmi));
+    bmi.sz = (uint32_t)sizeof(bmi); bmi.w = (int32_t)W; bmi.h = -(int32_t)H; bmi.pl = 1u; bmi.bpp = 32u;
+
+    g_demoQuit = 0;
+    uint32_t frame = 0u;
+    uint64_t tStart = qpc_us(qpcFreq);
+    h->defaultNode = O1GPU_WDDM_NODE_3D;
+    out_str("Live GPU demo window active (press ESC or close window to stop)...\r\n");
+
+    while (!g_demoQuit) {
+        O1D_MSG msg;
+        while (pPeekMsg(&msg, NULL, 0u, 0u, 1u /* PM_REMOVE */)) {
+            if (msg.msg == 0x0012U /* WM_QUIT */) { g_demoQuit = 1; break; }
+            if (pTransMsg) pTransMsg(&msg);
+            if (pDispMsg) pDispMsg(&msg);
+        }
+        if (g_demoQuit) break;
+
+        /* Shift base VA by animated pixel offset so G925 renders live scrolling hardware frame */
+        uint32_t shiftPx = (frame * 4u) & 0xFFFFu;
+        fauCpu[0] = FB_VA + (uint64_t)shiftPx * 4ULL;
+        u_dsb_oshst();
+
+        XringMaliAbiGroupSubmit sub; XringMaliAbiGroupSubmitReply srep;
+        u_zero(&sub, sizeof(sub)); u_zero(&srep, sizeof(srep));
+        sub.group_id = grpRep.base.group_id; sub.stream_addr = CS_VA; sub.stream_size = csN * 8u;
+        sub.subqueue_idx = 0u; sub.flags = XRING_MALI_SUBMIT_FLAG_WAIT_SYNC;
+        if (!ioctl_call(h, IOCTL_O1GPU_GROUP_SUBMIT, &sub, sizeof(sub), &srep, sizeof(srep), &br)) break;
+        u_dmb_osh();
+
+        const uint8_t *px = (const uint8_t *)(uintptr_t)(fbMap.cpu_va + (uint64_t)shiftPx * 4ULL);
+        pStretch(hdc, 0, 0, 768, 768, 0, 0, (int)W, (int)H, px, &bmi, 0u, 0x00CC0020U /* SRCCOPY */);
+        frame++;
+    }
+
+    uint64_t durMs = (qpc_us(qpcFreq) - tStart) / 1000ULL;
+    out_str("DEMO_DONE frames="); out_u64(frame); out_str(" ms="); out_u64(durMs);
+    out_str(" vidsch_sub="); out_u64(h->wddmSubmitCount); out_str("\r\n");
+
+    if (pRelDC && hdc) pRelDC(hwnd, hdc);
+    if (pDestroyWin && hwnd) pDestroyWin(hwnd);
+    { XringMaliAbiGroupDestroy gd = { grpRep.base.group_id }; (void)ioctl_call(h, IOCTL_O1GPU_GROUP_DESTROY, &gd, sizeof(gd), NULL, 0, &br); }
+    { XringMaliAbiVmUnmap u1 = { SH_VA, 4096ULL }, u2 = { DESC_VA, 4096ULL }, u3 = { CS_VA, 4096ULL }, u4 = { FB_VA, FB_SZ };
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u1, sizeof(u1), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u2, sizeof(u2), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u3, sizeof(u3), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_VM_UNMAP, &u4, sizeof(u4), NULL, 0, &br); }
+    { O1GPU_BO_CPU_UNMAP c1 = { shRep.handle, shMap.cpu_va, shMap.token, 0u };
+      O1GPU_BO_CPU_UNMAP c2 = { descRep.handle, descMap.cpu_va, descMap.token, 0u };
+      O1GPU_BO_CPU_UNMAP c3 = { fbRep.handle, fbMap.cpu_va, fbMap.token, 0u };
+      (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &c1, sizeof(c1), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &c2, sizeof(c2), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_BO_CPU_UNMAP, &c3, sizeof(c3), NULL, 0, &br); }
+    { XringMaliAbiBoFree f1 = { shRep.handle }, f2 = { descRep.handle }, f3 = { fbRep.handle };
+      (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &f1, sizeof(f1), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &f2, sizeof(f2), NULL, 0, &br);
+      (void)ioctl_call(h, IOCTL_O1GPU_BO_FREE, &f3, sizeof(f3), NULL, 0, &br); }
+    return 0;
+}
+
 void o1gpuctl_entry(void) {
     g_hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     WCHAR *cmdLine = GetCommandLineW();
     int doSelfTest = wcmd_contains_ascii(cmdLine, "--selftest");
+    int doStress   = wcmd_contains_ascii(cmdLine, "--stress");
+    int doDemo     = wcmd_contains_ascii(cmdLine, "--demo");
 
-    if (doSelfTest) {
+    if (doSelfTest || doStress || doDemo) {
         g_hLog = CreateFileW(L"C:\\Windows\\O1Drivers\\o1gpuctl.log",
                              GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, NULL);
     }
 
-    out_str("=== o1gpuctl v2.1 (Xiaomi Pad 7 Ultra / Immortalis-G925 MC16 Stage G2+G3) ===\r\n");
+    out_str("=== o1gpuctl v3.1 (Xiaomi Pad 7 Ultra / Immortalis-G925 MC16 WDDM2.5 VidSch + MaliCSF) ===\r\n");
 
-    HANDLE h = open_gpu_wait();
-    if (h == INVALID_HANDLE_VALUE) {
-        out_str("FAIL: Unable to open \\\\.\\O1Gpu err="); out_u64(GetLastError()); out_str("\r\n");
+    O1GPU_BRIDGE bridge;
+    if (!open_gpu_wait(&bridge)) {
+        out_str("FAIL: Unable to open o1gpu wdm_err="); out_u64(bridge.lastWdmErr);
+        out_str(" wddm_st=0x"); out_hex((uint32_t)bridge.lastWddmStatus, 8); out_str("\r\n");
         if (g_hLog != INVALID_HANDLE_VALUE) CloseHandle(g_hLog);
         ExitProcess(10);
+    }
+    O1GPU_BRIDGE *h = &bridge;
+    out_str("TRANSPORT=");
+    if (bridge.mode == 2) {
+        out_str("WDDM2.5 (VidSch hCtx3D=0x"); out_hex(bridge.hCtx[0], 8);
+        out_str(" Copy=0x"); out_hex(bridge.hCtx[1], 8);
+        out_str(" Compute=0x"); out_hex(bridge.hCtx[2], 8);
+        if (bridge.hCtx[0] == 0U) {
+            out_str(" st0=0x"); out_hex((uint32_t)bridge.lastCtxStatus[0], 8);
+        }
+        out_str(")\r\n");
+    } else {
+        out_str("WDM (\\\\.\\O1Gpu)\r\n");
     }
 
     /* Wait up to 10s for o1gpu.sys background bringup to finish */
@@ -680,13 +1334,21 @@ void o1gpuctl_entry(void) {
     if (!st.hw_ready) {
         out_str("FAIL: o1gpu.sys hw_ready == 0 after wait!\r\n");
         exitCode = 11;
+    } else if (doDemo) {
+        LONGLONG freq = 0;
+        QueryPerformanceFrequency(&freq);
+        exitCode = run_gpu_demo_window(h, &dev, freq);
+    } else if (doStress) {
+        LONGLONG freq = 0;
+        QueryPerformanceFrequency(&freq);
+        exitCode = run_gpu_stress(h, &dev, freq, 10u);
     } else if (doSelfTest) {
         LONGLONG freq = 0;
         QueryPerformanceFrequency(&freq);
         exitCode = run_stage_g2_selftest(h, &dev, freq);
     }
 
-    CloseHandle(h);
+    o1gpu_bridge_close(&bridge);
     if (g_hLog != INVALID_HANDLE_VALUE) CloseHandle(g_hLog);
     ExitProcess((UINT)exitCode);
 }

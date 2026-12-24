@@ -1,0 +1,64 @@
+; XRING O1 Dual-Device Physical Buttons HID Minidriver (Volume +/-, Mute Chord, Safe Power Key)
+; Targets: Xiaomi Pad 7 Ultra (jinghu) & Xiaomi 15S Pro (dijun)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = o1btn.cat
+DriverVer   = 12/20/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Btn.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1btn.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1BtnModels,NTarm64
+
+[O1BtnModels.NTarm64]
+%O1Btn.DeviceDesc% = O1Btn_Install, ACPI\XRNG0B01
+
+[O1Btn_Install.NT]
+CopyFiles = O1Btn.CopyFiles
+
+[O1Btn.CopyFiles]
+o1btn.sys,,,0x100
+
+[O1Btn_Install.NT.HW]
+AddReg = O1Btn.HW.AddReg
+
+[O1Btn.HW.AddReg]
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+
+[O1Btn_Install.NT.Services]
+AddService = o1btn, 0x00000002, O1Btn.Service
+
+[O1Btn.Service]
+DisplayName    = %O1Btn.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1btn.sys
+LoadOrderGroup = Extended Base
+AddReg         = O1Btn.Service.AddReg
+
+[O1Btn.Service.AddReg]
+; PowerKeyMode: 0=SAFE_SLEEP (default, zero accidental shutdown), 1=ALLOW_POWER_DOWN, 2=DISABLED
+HKR,"Parameters","PowerKeyMode",0x00010001,0
+HKR,"Parameters","PollIntervalMs",0x00010001,20
+HKR,"Parameters","LongPressMs",0x00010001,1200
+HKR,"Parameters","ChordMuteEnable",0x00010001,1
+
+[Strings]
+ProviderName      = "XRING O1 WoA"
+MfgName           = "Xiaomi / XRING O1"
+DiskName          = "XRING O1 Physical Buttons Driver Disk"
+O1Btn.DeviceDesc  = "XRING O1 Physical Buttons (Volume +/- & Power)"
+O1Btn.ServiceDesc = "XRING O1 PMIC SPMI HID Consumer/System Control Minidriver"

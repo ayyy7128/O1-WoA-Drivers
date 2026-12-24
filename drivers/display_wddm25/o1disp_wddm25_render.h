@@ -1281,7 +1281,7 @@ static void o1w_render_worker_thread(PVOID Context) {
         /* 2. Handle ResetEngine / ResetFromTimeout */
         if (a->ResetPending) {
             LONG tgt = a->ResetNodeOrdinal;
-            ULONG lastAborted = 0U;
+            ULONG lastAborted = (tgt >= 0 && (ULONG)tgt < nNodes) ? a->Nodes[tgt].CompletedFence : 0U;
             for (ULONG i = 0U; i < nNodes; ++i) {
                 if (tgt >= 0 && (ULONG)tgt != i) continue;
                 KIRQL irql = KeAcquireSpinLockRaiseToDpc(&a->SchedLock);
@@ -1291,15 +1291,24 @@ static void o1w_render_worker_thread(PVOID Context) {
                 while (!o1w_list_empty(&a->Nodes[i].Queue)) {
                     o1w_list_push_tail(&drained, o1w_list_pop_head(&a->Nodes[i].Queue));
                 }
+                ULONG nodeLast = a->Nodes[i].CompletedFence;
                 KeReleaseSpinLock(&a->SchedLock, irql);
-                if (active) { lastAborted = active->FenceId; o1w_abort_dma(active); }
+                if (active) {
+                    if ((LONG)(active->FenceId - nodeLast) > 0) nodeLast = active->FenceId;
+                    o1w_abort_dma(active);
+                }
                 while (!o1w_list_empty(&drained)) {
                     O1W_DMA_PRIV *d = (O1W_DMA_PRIV *)o1w_list_pop_head(&drained);
-                    lastAborted = d->FenceId;
+                    if ((LONG)(d->FenceId - nodeLast) > 0) nodeLast = d->FenceId;
                     o1w_abort_dma(d);
                 }
                 a->Nodes[i].WaitObj = a->Nodes[i].IdleEvent;
-                if (lastAborted) a->Nodes[i].CompletedFence = lastAborted;
+                a->Nodes[i].CompletedFence = nodeLast;
+                if (tgt >= 0) {
+                    lastAborted = nodeLast;
+                } else if ((LONG)(nodeLast - lastAborted) > 0) {
+                    lastAborted = nodeLast;
+                }
             }
             a->ResetLastAbortedFence = lastAborted;
             a->ResetPending = 0U;
@@ -1317,6 +1326,7 @@ static void o1w_render_worker_thread(PVOID Context) {
 
         NTSTATUS wst = KeWaitForMultipleObjects(nNodes + 2U, waitObjs, 1 /* WaitAny */, 0, 0, 0, NULL, waitBlocks);
         if (a->StopThreads) break;
+        if (a->ResetPending) continue;
 
         ULONG idx = (ULONG)wst;
         if (idx < nNodes) {

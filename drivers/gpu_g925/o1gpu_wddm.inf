@@ -1,0 +1,67 @@
+; Xiaomi Pad 7 Ultra (jinghu / XRING O1) ARM Immortalis-G925 MC16 WDDM 2.5 Render-Only Driver
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1gpu.cat
+DriverVer   = 12/24/2026,3.1.2.0
+PnpLockdown = 1
+
+[DestinationDirs]
+O1GpuWddm.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1gpu.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1GpuModels,NTarm64
+
+[O1GpuModels.NTarm64]
+%O1Gpu.DeviceDesc% = O1GpuWddm_Install, ACPI\XRNG0925
+
+[O1GpuWddm_Install.NT]
+FeatureScore = D1
+CopyFiles    = O1GpuWddm.CopyFiles
+AddReg       = O1GpuWddm_SoftwareDeviceSettings
+
+[O1GpuWddm_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, d3d10warp
+HKR,, UserModeDriverName,      %REG_MULTI_SZ%, d3d10warp.dll, d3d10warp.dll, d3d10warp.dll, d3d10warp.dll
+HKR,, VgaCompatible,           %REG_DWORD%,    0
+HKR,, OpenGLDriverName,        %REG_MULTI_SZ%, "C:\Windows\System32\o1gl_zink_arm64.dll"
+HKR,, OpenGLDriverNameWow,     %REG_MULTI_SZ%, "C:\Windows\SysWOW64\o1gl_zink_x86.dll"
+HKR,, OpenGLFlags,             %REG_DWORD%,    0x00000003
+HKR,, OpenGLFlagsWow,          %REG_DWORD%,    0x00000003
+HKR,, OpenGLVersion,           %REG_DWORD%,    0x00001000
+HKR,, OpenGLVersionWow,        %REG_DWORD%,    0x00001000
+HKLM, SOFTWARE\Khronos\Vulkan\Drivers, "C:\Windows\System32\panvk_icd.aarch64.json", %REG_DWORD%, 0
+HKLM, SOFTWARE\Khronos\Vulkan\Drivers, "C:\Windows\System32\panvk_icd.x86_64.json", %REG_DWORD%, 0
+HKLM, SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers, "C:\Windows\SysWOW64\panvk_icd.x86.json", %REG_DWORD%, 0
+
+[O1GpuWddm.CopyFiles]
+o1gpu.sys,,,0x100
+
+[O1GpuWddm_Install.NT.Services]
+AddService = o1gpu, 0x00000002, O1GpuWddm.Service
+
+[O1GpuWddm.Service]
+DisplayName    = %O1Gpu.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+ServiceBinary  = %12%\o1gpu.sys
+LoadOrderGroup = Video
+
+[Strings]
+REG_MULTI_SZ      = 0x00010000
+REG_DWORD         = 0x00010001
+ProviderName      = "XRING O1 WoA"
+MfgName           = "Xiaomi / ARM"
+DiskName          = "Xiaomi Pad 7 Ultra Immortalis-G925 WDDM 2.5 Driver Disk"
+O1Gpu.DeviceDesc  = "ARM Immortalis-G925 MC16"
+O1Gpu.ServiceDesc = "XRING O1 ARM Immortalis-G925 MC16 Driver"
