@@ -1,0 +1,69 @@
+; Xiaomi Pad 7S Pro (violin / O81A / XRING O1) Novatek NT36536 SPI9 Touch Screen HID Minidriver
+; 匹配的 ACPI _HID 由 violin UEFI 的 DSDT 决定；此处假定 XRNG3653（与 jinghu XRNG9916 / dijun XRNG3910 同族）。
+; 若 UEFI 使用其它 _HID，请同步修改下面 [O1TouchModels.NTarm64] 的硬件 ID。
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = o1touch.cat
+DriverVer   = 12/22/2026,1.0.0.5
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Touch.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1touch.sys = 1,,
+o1touch_fw.bin = 1,,
+
+[Manufacturer]
+%MfgName% = O1TouchModels,NTarm64
+
+[O1TouchModels.NTarm64]
+%O1Touch.DeviceDesc% = O1Touch_Install, ACPI\XRNG3653
+
+[O1Touch_Install.NT]
+CopyFiles = O1Touch.CopyFiles
+
+[O1Touch.CopyFiles]
+o1touch.sys,,,0x100
+o1touch_fw.bin,,,0x100
+
+[O1Touch_Install.NT.HW]
+AddReg = O1Touch.HW.AddReg
+
+[O1Touch.HW.AddReg]
+HKR,,"LegacyTouchScaling",0x00010001,0
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+
+[O1Touch_Install.NT.Services]
+AddService = o1touch, 0x00000002, O1Touch.Service
+
+[O1Touch.Service]
+DisplayName    = %O1Touch.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1touch.sys
+LoadOrderGroup = Extended Base
+AddReg         = O1Touch.Service.AddReg
+
+[O1Touch.Service.AddReg]
+; Rotation=0xFFFFFFFF 表示自动：驱动按 NT36536 fw info 的 abs_x/abs_y 与面板方向自行选择 0/1/2/3
+HKR,"Parameters","Rotation",0x00010001,4294967295
+HKR,"Parameters","SwapXY",0x00010001,0
+HKR,"Parameters","InvertX",0x00010001,0
+HKR,"Parameters","InvertY",0x00010001,0
+HKR,"Parameters","EdgeGripFilter",0x00010001,0
+
+[Strings]
+ProviderName        = "XRING O1 WoA"
+MfgName             = "Xiaomi / Novatek"
+DiskName            = "Xiaomi Pad 7S Pro Novatek Touch Driver Disk"
+O1Touch.DeviceDesc  = "Xiaomi Pad 7S Pro Novatek NT36536 Touch Screen"
+O1Touch.ServiceDesc = "XRING O1 Novatek NT36536 SPI9 HID Minidriver"
