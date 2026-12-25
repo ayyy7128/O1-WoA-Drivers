@@ -1,6 +1,6 @@
 # O1-WoA-Drivers (Windows on ARM64 Drivers & Guides for Xiaomi XRING O1)
 
-本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun` / 小米 Pad 7S Pro `violin`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如蓝牙、音频发声、手写笔、霍尔传感器等）暂不合入主分支，待单模块实机验收后再逐步合入。
+本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun` / 小米 Pad 7S Pro `violin`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如音频发声、手写笔、霍尔传感器等）暂不合入主分支，待单模块实机验收后再逐步合入。
 
 > **合规说明**：本仓库不包含任何微软闭源二进制（如原版 `storufs.sys`、`ntoskrnl.exe`、`ndis.sys`）、不包含任何 OEM 闭源固件（如 `WIFI_*MT6639*.bin`、`o1touch_fw.bin`）与厂商内核模块源码，也不包含测试签名私钥。所有依赖固件均需用户从本机 Android `/vendor/firmware/`、`/odm/firmware/` 或 Windows 11 ARM64 镜像自行提取。
 
@@ -12,7 +12,8 @@
 | **DPU 看门狗喂狗 & 服务注册** | `drivers/dpu_watchdog/` (`o1dpu`) | Boot-start | ✅ 已实机验证 | ✅ 已实机验证 | ✅ 已实机验证 | 稳定喂狗防止重启；开机幂等注册 `O1DrvSvc` 自动安装服务 |
 | **多点触控屏 (120Hz)** | `drivers/touch/goodix_7997f_jinghu/` (`o1touch v1.0.0.8`)<br>`drivers/touch/synaptics_s3910_dijun/` (`o1touch v1.0.0.2`)<br>`drivers/touch/novatek_nt36536_violin/` (`o1touch v1.0.0.5`) | `XRNG9916` (`jinghu`)<br>`XRNG3910` (`dijun`)<br>`XRNG3653` (`violin`) | ✅ 120Hz 流畅可用 | ✅ 可用 | ✅ 120Hz 流畅可用 | `jinghu` 为 Goodix 7997F 纯 THP 15.36MHz SPI9；`dijun` 为 Synaptics S3910 TCM v1 SPI9；`violin` 为 Novatek NT36536 TDDI SPI9（需自行从设备 `/odm/firmware/` 提取固件） |
 | **内屏高刷与硬件调光** | `drivers/display_wddm25/` (`o1disp_wddm25 v2.5.0.3`)<br>`drivers/display_kmdod/` (`o1disp v1.0.0.8`)<br>`drivers/display_kmdod_violin/` (`o1disp v1.0.0.10`) | `XRNGD001` | ✅ WDDM 2.5 已验证 | ⏳ 待单测 | ✅ LCD 调光已验证 | `jinghu` 采用 Full WDDM 2.5 + 14-bit DBV OLED 调光（同时保留 `o1disp` 轻量 KMDOD 备选）；`violin` 为 3200×2136 LCD KMDOD + KTZ8866A I2C11 硬件背光（`BRIGHTNESS_V3`） |
-| **MT6639 原生 WDI Wi-Fi 7** | `drivers/wifi_mt6639_wdi/` (`o1wifi v1.0.2.2`)<br>`drivers/wifi_mt6639/` (NDIS 6.30 参考基线) | `XRNG6639` | ✅ 原生 WDI 压测通过 | ⏳ 待单测 | ✅ 已实机验证联网 | 纯 C 零 WDF 实现 WDI 1.1.12 下沿（`NdisMRegisterWdiMiniportDriver` + `wdiwifi.sys`），接入系统原生 WLAN 开关与控制中心；`jinghu` 64 线程 9m52s 压测 **13.00 GB** / 峰值 **399.06 Mbps** / 均速 **191.44 Mbps**，0 断线 0 蓝屏（首发框架由 `@ChaYeWuu` 贡献） |
+| **MT6639 原生 WDI Wi-Fi 7** | `drivers/wifi_mt6639_wdi/` (`o1wifi v1.0.2.4`)<br>`drivers/wifi_mt6639/` (NDIS 6.30 参考基线) | `XRNG6639` | ✅ 原生 WDI 压测通过 | ⏳ 待单测 | ✅ 已实机验证联网 | 纯 C 零 WDF 实现 WDI 1.1.12 下沿（`NdisMRegisterWdiMiniportDriver` + `wdiwifi.sys`），接入系统原生 WLAN 开关与控制中心，并实现与 `o1bt` 的 Connsys v3 双无线共启防撞（`O1SpmiFfaSync`）；`jinghu` 64 线程 9m52s 压测 **13.00 GB** / 峰值 **399.06 Mbps** / 均速 **191.44 Mbps**，0 断线 0 蓝屏（首发框架由 `@ChaYeWuu` 贡献） |
+| **MT6639 原生蓝牙 5.4 (BTHX)** | `drivers/bluetooth_mt6639/` (`o1bt v1.0.1.0` + `o1btctl`) | `XRNG663B` | ✅ 原生蓝牙配对与耳机连接通过 | ⏳ 待单测 | ⏳ 待单测 | 纯 C 零 WDF 实现 Windows 原生蓝牙 BTHX 下层过滤传输驱动（`Include=bth.inf` + `BthMini.sys` + `BthPort.sys` + `LowerFilters=o1bt`）：DW-APB UART3 3 Mbps 硬件流控、Android 原版 `dma_flag=1` 5 段固件加载 + `connfem (0x55)`、`DISPATCH_LEVEL` 安全异步 TX/RX（EVT/ACL 分队列）；实机在 Windows 设置开关、实时扫描并连接 `Technics EAH-AZ80` 耳机（含电量显示），与 Wi-Fi 7 共启 0 蓝屏（需自行提取 `BT_RAM_CODE_MT6639_x12_dx3_1_hdr.bin`） |
 | **GPU (Immortalis-G925 MC16)** | `drivers/gpu_g925/` (`o1gpu_wddm v3.1.2.0` + `panvk_win32/` + `build_mesa_panvk_zink_multiarch.py`) | `XRNG0925` | ✅ WDDM 2.5 + Vulkan 1.4 + OpenGL 实机通过 | ⏳ 待单测 | ⏳ 待单测 | WDDM 2.5 Render-Only KMD（GpuMmu `0x8078` + 3D/Copy/Compute 三节点 + 任务管理器实时负载 + TDR `0x119` 免疫）；桥接上游 **Mesa 26.3.2 PanVK v13（Vulkan 1.4.363）+ Zink OpenGL**（ARM64/x64/x86 全架构），实机 3D 三角形像素级完整、64-step 3D Raymarched 甜甜圈实测 **104.2 FPS** |
 | **电池与快充管理** | `drivers/battery/` (`o1batt v1.0.0.6` + `o1battctl`) | `XRNG2756` | ✅ 实机通过 | ⏳ 待单测 | ⏳ 待单测 | `bq27z561` + `SC6601A` 电量百分比、充放电热插拔切换灵敏无蓝屏，与 `o1dp` 共用 `\BaseNamedObjects\O1I2c6Sync` 互斥锁 |
 | **USB-C DP Alt-Mode** | `drivers/dp_altmode/` (`o1dp v1.0.0.2` + `o1dpctl`) | — | ✅ I2C6 共存实机无冲突 | ⏳ 待单测 | ⏳ 待单测 | SC6601A PD / HL5281 / PS5169 / ComboPHY TCA 完整链路，接入 `\BaseNamedObjects\O1I2c6Sync` 与 `o1batt` 零竞态 |
@@ -26,7 +27,6 @@
 ## 暂未合入（开发中 / 半成品）模块清单
 
 以下模块虽有离线原型代码，但尚未在实机完成完整功能闭环，暂不随本仓库主分支发布：
-- MT6639 蓝牙（`o1bt`）
 - 音频 Stage-2 原生 WaveRT (`portcls.sys`) 发声与 ASP/ADSP 上电链路
 - CPU 调频（`o1cpufreq`）、霍尔传感器（`o1hall`）、自动旋转传感器（`o1sensor`）、Pad 触控笔（`o1pen`）、`jinghu` 磁吸键盘（`o1pogo`）
 

@@ -1396,6 +1396,7 @@ typedef struct _O1_WIFI_ADAPTER {
 
     /* MMIO */
     uintptr_t spmi, periCrg, pctrl, gpio, periIom, periIoc;
+    uintptr_t lpisGpio, lpisIoc, lpisIom;
     uintptr_t hss2Ioc, hss2Iom, hss2Crg, hss2Top;
     uintptr_t dbi, atu, cfg, ctrl, phy, phyApb, bar0;
     uint32_t dbi_ver, last_rom;
@@ -1650,8 +1651,11 @@ static int pcie_map_all(O1_WIFI_ADAPTER *a)
     a->periCrg = (uintptr_t)MmMapIoSpace(0xEC001000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
     a->pctrl   = (uintptr_t)MmMapIoSpace(0xEC002000LL, 0x2000u, 0);
     a->gpio    = (uintptr_t)MmMapIoSpace(0xEC128000LL, 0x1000u, 0);
-    a->periIom = (uintptr_t)MmMapIoSpace(0xEC130000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
-    a->periIoc = (uintptr_t)MmMapIoSpace(0xEC139000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
+    a->periIom  = (uintptr_t)MmMapIoSpace(0xEC130000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
+    a->periIoc  = (uintptr_t)MmMapIoSpace(0xEC139000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
+    a->lpisGpio = (uintptr_t)MmMapIoSpace(0xE000C000LL, 0x1000u, 0);
+    a->lpisIoc  = (uintptr_t)MmMapIoSpace(0xE000D000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
+    a->lpisIom  = (uintptr_t)MmMapIoSpace(0xE1506000LL, O1WIFI_PRJ060_SAFE_LIMIT, 0);
     a->hss2Ioc = (uintptr_t)MmMapIoSpace(0xCF000000LL, 0x1000u, 0);
     a->hss2Iom = (uintptr_t)MmMapIoSpace(0xCF001000LL, 0x1000u, 0);
     a->hss2Crg = (uintptr_t)MmMapIoSpace(0xCF401000LL, 0x1000u, 0);
@@ -1680,6 +1684,9 @@ static void pcie_unmap_all(O1_WIFI_ADAPTER *a)
     if (a->hss2Crg) { MmUnmapIoSpace((PVOID)a->hss2Crg, 0x1000u);                  a->hss2Crg = 0; }
     if (a->hss2Iom) { MmUnmapIoSpace((PVOID)a->hss2Iom, 0x1000u);                  a->hss2Iom = 0; }
     if (a->hss2Ioc) { MmUnmapIoSpace((PVOID)a->hss2Ioc, 0x1000u);                  a->hss2Ioc = 0; }
+    if (a->lpisIom)  { MmUnmapIoSpace((PVOID)a->lpisIom,  O1WIFI_PRJ060_SAFE_LIMIT); a->lpisIom  = 0; }
+    if (a->lpisIoc)  { MmUnmapIoSpace((PVOID)a->lpisIoc,  O1WIFI_PRJ060_SAFE_LIMIT); a->lpisIoc  = 0; }
+    if (a->lpisGpio) { MmUnmapIoSpace((PVOID)a->lpisGpio, 0x1000u);                  a->lpisGpio = 0; }
     if (a->periIoc) { MmUnmapIoSpace((PVOID)a->periIoc, O1WIFI_PRJ060_SAFE_LIMIT); a->periIoc = 0; }
     if (a->periIom) { MmUnmapIoSpace((PVOID)a->periIom, O1WIFI_PRJ060_SAFE_LIMIT); a->periIom = 0; }
     if (a->gpio)    { MmUnmapIoSpace((PVOID)a->gpio,    0x1000u);                  a->gpio    = 0; }
@@ -2061,15 +2068,70 @@ static int pcie1_bringup(O1_WIFI_ADAPTER *a)
         o1_sleep_ms(5);
     }
 
-    /* 1. Connsys v3 power: pulse WF_RST_N LOW -> HIGH so MT6639 starts in clean ROM state */
-    peri_rmw32(a->periIom, 0xCCu, 7u, 0u); peri_rmw32(a->periIoc, 0x60u, 0xFFu, 0x10u);
-    gpio_out(gpio4, 0u, 0);
-    o1_sleep_ms(20);
-    gpio_out(gpio4, 0u, 1);
-    o1_sleep_ms(30);
-    peri_rmw32(a->periIom, 0xD4u, 7u, 0u); peri_rmw32(a->periIoc, 0x68u, 0xFFu, 0x10u);
-    gpio_out(gpio4, 2u, 1);
-    o1_sleep_ms(20);
+    /* 1. Connsys v3 cold power-on matching Android connv3_core.c L360-391 + f1_pmic.c L275-307
+     *    + btmtk_proj_sp.c L522-525 & L1626:
+     *    Serialized with o1bt via O1SpmiFfaSync!
+     *    If o1bt (Stage-2 BTHX auto-boot) ALREADY brought up PMIC_EN=1 & BT_RST_N=1 before Wi-Fi's
+     *    first scan, NEVER toggle BT_RST_N, GPIO_084, GPIO_035/036, UART3_4, or PMIC_EN — ONLY pulse
+     *    WF_RST_N (GPIO_113) 0->1 (exact Android second-radio power-on sequence)! */
+    int locked_c3 = lock_shared_bus_strict(a, "connv3");
+    uint32_t g4_pre = rd32(gpio4, 0x50u);
+    int bt_already_up = (((g4_pre & (1u << 2)) != 0u) && ((g4_pre & (1u << 1)) != 0u));
+
+    if (bt_already_up) {
+        peri_rmw32(a->periIom, 0xCCu, 7u, 0u); peri_rmw32(a->periIoc, 0x60u, 0xFFu, 0x10u);
+        gpio_out(gpio4, 0u, 0);
+        o1_sleep_ms(20);
+        gpio_out(gpio4, 0u, 1);
+        o1_sleep_ms(30);
+        wlog_str("connv3_bt_already_up=1\r\n");
+    } else {
+        /* 1a. bt-find-my-phone (GPIO_084 = GPIO3 bit 3): pulse HIGH 5ms -> LOW (leave PowerOffBLE) */
+        peri_rmw32(a->periIom, 0x74u, 7u, 0u); peri_rmw32(a->periIoc, 0x08u, 0xFFu, 0x10u);
+        gpio_out(a->gpio, 3u, 1);
+        o1_sleep_ms(5);
+        gpio_out(a->gpio, 3u, 0);
+
+        /* 1b. connv3_uart_pre(): LPIS SCP UART1_4 (GPIO_035/036 = GPIO1 bits 3/4) output HIGH */
+        if (a->lpisGpio && a->lpisIom && a->lpisIoc) {
+            uintptr_t gpio1 = a->lpisGpio + 0x80u;
+            peri_rmw32(a->lpisIom, 0xA4u, 7u, 0u); peri_rmw32(a->lpisIoc, 0xA4u, 0xFFu, 0x10u);
+            peri_rmw32(a->lpisIom, 0xA8u, 7u, 0u); peri_rmw32(a->lpisIoc, 0xA8u, 0xFFu, 0x10u);
+            gpio_out(gpio1, 3u, 1);
+            gpio_out(gpio1, 4u, 1);
+        }
+
+        /* 1c. Unreset DWUART3 so UART3_TXD idles HIGH (1.8V MARK), set UART3_4 pre-on pins (RXD=GPIO PD strap) */
+        peri_wr32(a->periCrg, 0x20Cu, 0x10001000u); /* SC_GT_CLK_UART */
+        peri_wr32(a->periCrg, 0x010u, 0x00140000u); /* pclk_uart3_abrg (bit18) + clk_uart3 (bit20) */
+        peri_wr32(a->periCrg, 0x120u, 0x00200000u); /* deassert ip_rst_uart3_n (bit21) */
+        peri_rmw32(a->periIom, 0x108u, 7u, 1u); peri_rmw32(a->periIoc, 0x9Cu, 0xFFu, 0x10u); /* TXD */
+        peri_rmw32(a->periIom, 0x10Cu, 7u, 0u); peri_rmw32(a->periIoc, 0xA0u, 0xFFu, 0x14u); /* RXD strap PD */
+        gpio_in(gpio4, 16u);
+        peri_rmw32(a->periIom, 0x110u, 7u, 1u); peri_rmw32(a->periIoc, 0xA4u, 0xFFu, 0x14u); /* CTS */
+        peri_rmw32(a->periIom, 0x114u, 7u, 1u); peri_rmw32(a->periIoc, 0xA8u, 0xFFu, 0x10u); /* RTS */
+
+        /* 1d. WF_RST_N (GPIO_113, bit 0) + BT_RST_N (GPIO_114, bit 1) LOW -> HIGH BEFORE PMIC_EN rises */
+        peri_rmw32(a->periIom, 0xCCu, 7u, 0u); peri_rmw32(a->periIoc, 0x60u, 0xFFu, 0x10u);
+        peri_rmw32(a->periIom, 0xD0u, 7u, 0u); peri_rmw32(a->periIoc, 0x64u, 0xFFu, 0x10u);
+        gpio_out(gpio4, 0u, 0);
+        gpio_out(gpio4, 1u, 0);
+        o1_sleep_ms(20);
+        gpio_out(gpio4, 0u, 1);
+        gpio_out(gpio4, 1u, 1);
+        o1_sleep_ms(30);
+
+        /* 1e. Raise CONNV3_PMIC_EN (GPIO_115, bit 2) -> 20ms settle -> connv3_uart_default() (UART1_4) */
+        peri_rmw32(a->periIom, 0xD4u, 7u, 0u); peri_rmw32(a->periIoc, 0x68u, 0xFFu, 0x10u);
+        gpio_out(gpio4, 2u, 1);
+        o1_sleep_ms(20);
+        if (a->lpisIom && a->lpisIoc) {
+            peri_rmw32(a->lpisIom, 0xA4u, 7u, 1u); peri_rmw32(a->lpisIoc, 0xA4u, 0xFFu, 0x10u);
+            peri_rmw32(a->lpisIom, 0xA8u, 7u, 1u); peri_rmw32(a->lpisIoc, 0xA8u, 0xFFu, 0x18u);
+        }
+        wlog_str("connv3_cold_bt_ready=1\r\n");
+    }
+    if (locked_c3) unlock_shared_bus(a);
 
     /* Strict SPMI clk32k_o2 enable (0x1001 |= 1) under O1SpmiFfaSync + readback verification & retries */
     int clk_ok = 0;

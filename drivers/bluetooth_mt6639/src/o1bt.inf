@@ -1,0 +1,62 @@
+; XRING O1 (Xiaomi Pad 7 Ultra / Xiaomi 15S Pro) MediaTek MT6639 Bluetooth HCI/BTHX Driver
+; Stage-2: Native Windows Bluetooth Stack (BthMini.sys + BthPort.sys) via LowerFilter BTHX Transport
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %ProviderName%
+CatalogFile = o1bt.cat
+DriverVer   = 12/25/2026,1.0.1.0
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Bt.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1bt.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1BtModels,NTarm64
+
+[O1BtModels.NTarm64]
+%O1Bt.DeviceDesc% = O1Bt_Install, ACPI\XRNG663B
+
+[O1Bt_Install.NT]
+Include   = bth.inf
+Needs     = BthMini.NT
+CopyFiles = O1Bt.CopyFiles
+
+[O1Bt.CopyFiles]
+o1bt.sys,,,0x100
+
+[O1Bt_Install.NT.HW]
+Include = bth.inf
+Needs   = BthMini.NT.HW
+AddReg  = O1Bt_Install.NT.HW.AddReg
+
+[O1Bt_Install.NT.HW.AddReg]
+HKR,,"LowerFilters",0x00010000,"o1bt"
+
+[O1Bt_Install.NT.Services]
+Include    = bth.inf
+Needs      = BthMini.NT.Services
+AddService = o1bt, , O1Bt.Service
+
+[O1Bt.Service]
+DisplayName    = %O1Bt.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1bt.sys
+LoadOrderGroup = PNP Filter
+
+[Strings]
+ProviderName     = "XRING O1 WoA"
+MfgName          = "Xiaomi / MediaTek"
+DiskName         = "XRING O1 MediaTek MT6639 Bluetooth Driver Disk"
+O1Bt.DeviceDesc  = "Xiaomi XRING O1 MediaTek MT6639 Bluetooth 5.4"
+O1Bt.ServiceDesc = "XRING O1 MediaTek MT6639 UART HCI & BTHX LowerFilter Driver"
