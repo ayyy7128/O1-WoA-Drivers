@@ -1094,6 +1094,20 @@ static void suite_10_negative_and_bounds_fuzzing(void)
 
     /* 6. Short OID buffer (< 16B) -> BUFFER_TOO_SHORT */
     CHECK_EQ(send_wdi_oid(O1W_OID_WDI_TASK_OPEN, 8U, 8U, 0, 0), O1W_NDIS_STATUS_BUFFER_TOO_SHORT, "Short OID buf rejected");
+
+    /* 7. Beacon RSN IE group cipher propagation (TKIP=0x02 vs CCMP=0x04) */
+    {
+        O1W_U8 bcn_tkip[160], bcn_ccmp[160];
+        static const O1W_U8 test_ssid[6] = { 'H','O','M','E','A','P' };
+        O1W_U32 lt = o1w_build_beacon_body_ex(bcn_tkip, sizeof(bcn_tkip), test_ssid, 6U, 6U, O1W_TRUE, O1W_FALSE, 2U, 0ULL);
+        O1W_U32 lc = o1w_build_beacon_body_ex(bcn_ccmp, sizeof(bcn_ccmp), test_ssid, 6U, 6U, O1W_TRUE, O1W_FALSE, 4U, 0ULL);
+        CHECK(lt >= 55U && lc == lt, "Beacon body lengths match");
+        /* RSN IE starts at offset lt - 22; byte +7 is Group Cipher Suite Type */
+        CHECK_EQ(bcn_tkip[lt - 22U], 0x30U, "TKIP beacon has RSN IE");
+        CHECK_EQ(bcn_tkip[lt - 22U + 7U], 0x02U, "TKIP group cipher byte == 0x02");
+        CHECK_EQ(bcn_ccmp[lc - 22U], 0x30U, "CCMP beacon has RSN IE");
+        CHECK_EQ(bcn_ccmp[lc - 22U + 7U], 0x04U, "CCMP group cipher byte == 0x04");
+    }
 }
 
 void mainCRTStartup(void)

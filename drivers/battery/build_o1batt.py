@@ -200,7 +200,12 @@ def run_host_unit_tests(k32_x64_lib: Path) -> None:
 
 
 def build_sys_for_device(device: str, ntos_lib: Path, battc_lib: Path) -> Path:
-    macro = "O1BATT_TARGET_JINGHU" if device == "jinghu" else "O1BATT_TARGET_DIJUN"
+    macro_map = {
+        "jinghu": "O1BATT_TARGET_JINGHU",
+        "dijun":  "O1BATT_TARGET_DIJUN",
+        "violin": "O1BATT_TARGET_VIOLIN",
+    }
+    macro = macro_map[device]
     obj_path = BUILD_DIR / f"o1batt_{device}.obj"
     pkg_dir  = OUT_DIR / device / "o1batt"
     pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -252,11 +257,12 @@ def write_device_inf(device: str) -> Path:
     pkg_dir = OUT_DIR / device / "o1batt"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     inf_path = pkg_dir / "o1batt.inf"
-    desc = (
-        "Xiaomi Pad 7 Ultra (jinghu) Battery & USB-C PD Controller"
-        if device == "jinghu"
-        else "Xiaomi 15S Pro (dijun) Battery & USB-C PD Controller"
-    )
+    desc_map = {
+        "jinghu": "Xiaomi Pad 7 Ultra (jinghu) Battery & USB-C PD Controller",
+        "dijun":  "Xiaomi 15S Pro (dijun) Battery & USB-C PD Controller",
+        "violin": "Xiaomi Pad 7S Pro (violin) Battery & USB-C PD Controller",
+    }
+    desc = desc_map[device]
     text = (SRC_DIR / "o1batt.inf").read_text(encoding="utf-8")
     text = text.replace(
         'O1Batt.DeviceDesc  = "Xiaomi XRING O1 Battery & USB-C PD Controller"',
@@ -534,7 +540,7 @@ def build_and_sign_cat(cat_path: Path, member_files: list[Path], os_attr: str = 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build, test, verify & sign XRING O1 o1batt driver suite")
     ap.add_argument("--no-sign", action="store_true", help="Skip Authenticode/.cat signing (sandbox dry-run)")
-    ap.add_argument("--sign-only", action="store_true", help="Only sign existing out/{jinghu,dijun}/o1batt packages")
+    ap.add_argument("--sign-only", action="store_true", help="Only sign existing out/{jinghu,dijun,violin}/o1batt packages")
     args = ap.parse_args()
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
@@ -542,8 +548,10 @@ def main() -> int:
 
     sys_jinghu = OUT_DIR / "jinghu" / "o1batt" / "o1batt.sys"
     sys_dijun  = OUT_DIR / "dijun"  / "o1batt" / "o1batt.sys"
+    sys_violin = OUT_DIR / "violin" / "o1batt" / "o1batt.sys"
     inf_jinghu = OUT_DIR / "jinghu" / "o1batt" / "o1batt.inf"
     inf_dijun  = OUT_DIR / "dijun"  / "o1batt" / "o1batt.inf"
+    inf_violin = OUT_DIR / "violin" / "o1batt" / "o1batt.inf"
     ctl_exe    = OUT_DIR / "o1battctl.exe"
 
     if not args.sign_only:
@@ -561,10 +569,11 @@ def main() -> int:
         # 1. Host Unit Tests
         run_host_unit_tests(k32_x64_lib)
 
-        # 2. Build ARM64 drivers for BOTH jinghu & dijun
-        print("[2/6] Compiling ARM64 o1batt.sys for jinghu & dijun (-mgeneral-regs-only, /dll)...")
+        # 2. Build ARM64 drivers for jinghu, dijun & violin
+        print("[2/6] Compiling ARM64 o1batt.sys for jinghu, dijun & violin (-mgeneral-regs-only, /dll)...")
         sys_jinghu = build_sys_for_device("jinghu", ntos_lib, battc_lib)
         sys_dijun  = build_sys_for_device("dijun",  ntos_lib, battc_lib)
+        sys_violin = build_sys_for_device("violin", ntos_lib, battc_lib)
 
         # 3. Build ARM64 CLI o1battctl.exe
         print("[3/6] Compiling ARM64 o1battctl.exe...")
@@ -574,18 +583,20 @@ def main() -> int:
         print("[4/6] Writing per-device o1batt.inf packages...")
         inf_jinghu = write_device_inf("jinghu")
         inf_dijun  = write_device_inf("dijun")
+        inf_violin = write_device_inf("violin")
 
         # 5. Self-check Gates 2/3/4
         print("[5/6] Self-verifying Gates 2 (.reloc/ARM64), 3 (0 SIMD/FP), 4 (Imports)...")
         self_check_sys_gates(sys_jinghu)
         self_check_sys_gates(sys_dijun)
+        self_check_sys_gates(sys_violin)
 
     # 6. Authenticode signing & .cat generation
     if args.no_sign:
         print("[6/6] Skipping signing (--no-sign active).")
     else:
         print("[6/6] Authenticode signing (.sys) & generating signed .cat packages (O1TestSign)...")
-        for dev, sp, ip in (("jinghu", sys_jinghu, inf_jinghu), ("dijun", sys_dijun, inf_dijun)):
+        for dev, sp, ip in (("jinghu", sys_jinghu, inf_jinghu), ("dijun", sys_dijun, inf_dijun), ("violin", sys_violin, inf_violin)):
             sign_authenticode_sha256(sp)
             cat_p = sp.parent / "o1batt.cat"
             build_and_sign_cat(cat_p, [ip, sp])
@@ -595,9 +606,10 @@ def main() -> int:
             )
 
     print("========================================================================")
-    print("  BUILD COMPLETE: o1batt suite (jinghu + dijun + o1battctl.exe)")
+    print("  BUILD COMPLETE: o1batt suite (jinghu + dijun + violin + o1battctl.exe)")
     print(f"  jinghu sys : {sys_jinghu} (sha256={sha256_file(sys_jinghu)})")
     print(f"  dijun  sys : {sys_dijun} (sha256={sha256_file(sys_dijun)})")
+    print(f"  violin sys : {sys_violin} (sha256={sha256_file(sys_violin)})")
     print(f"  cli    exe : {ctl_exe} (sha256={sha256_file(ctl_exe)})")
     print("========================================================================")
     return 0

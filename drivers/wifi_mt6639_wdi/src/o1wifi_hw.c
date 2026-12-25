@@ -4256,17 +4256,24 @@ static int cmd_bss_update(O1_WIFI_ADAPTER *a, const SCAN_ENTRY *ap, int post_ass
     return submit_uni_cmd(a, 0x0002u, 0x07u, p, off, 1u, &st, rx_tmp, RX_EVT_SLOT_SZ, &rl, 300u, 0) && st == 0;
 }
 
-static int cmd_install_key(O1_WIFI_ADAPTER *a, uint8_t widx, const uint8_t peer[6], int pw, uint8_t kid, const uint8_t key16[16], uint8_t *rx_tmp)
+static int cmd_install_key_ex(O1_WIFI_ADAPTER *a, uint8_t widx, const uint8_t peer[6], int pw,
+                              uint8_t kid, uint8_t cipher, const uint8_t *key, uint8_t key_len, uint8_t *rx_tmp)
 {
     uint8_t p[0x4C]; memset(p, 0, sizeof(p));
+    if (key_len > 32u) key_len = 32u;
     p[1] = widx; put_le16(p + 8, 0x27u); put_le16(p + 10, 0x44u);
     p[12] = 1u; p[13] = pw ? 1u : 0u; p[14] = pw ? 1u : 0u;
-    memcpy(p + 16, peer, 6u); p[23] = 4u; p[24] = kid; p[25] = 16u; p[26] = widx;
-    memcpy(p + 28, key16, 16u);
+    memcpy(p + 16, peer, 6u); p[23] = cipher; p[24] = kid; p[25] = key_len; p[26] = widx;
+    memcpy(p + 28, key, key_len);
     uint32_t st = 0xFFu, rl = 0;
     int ok = submit_uni_cmd(a, 0x0003u, 0x07u, p, sizeof(p), 1u, &st, rx_tmp, RX_EVT_SLOT_SZ, &rl, 300u, 0) && st == 0;
     o1_sec_zero(p, sizeof(p));
     return ok;
+}
+
+static int cmd_install_key(O1_WIFI_ADAPTER *a, uint8_t widx, const uint8_t peer[6], int pw, uint8_t kid, const uint8_t key16[16], uint8_t *rx_tmp)
+{
+    return cmd_install_key_ex(a, widx, peer, pw, kid, 4u, key16, 16u, rx_tmp);
 }
 
 #ifdef O1WIFI_WDI_MODE
@@ -5434,7 +5441,8 @@ static void wifi_worker_thread(PVOID ctx)
     while (!__atomic_load_n(&a->StopFlag, __ATOMIC_ACQUIRE)) {
         if (__atomic_exchange_n(&a->wdi_radio_ind_pending, 0, __ATOMIC_ACQ_REL)) {
             O1W_U8 rbuf[32];
-            O1W_U32 rlen = o1w_tlv_encode_radio_status(rbuf, (O1W_U32)sizeof(rbuf), O1W_TRUE, O1W_TRUE);
+            O1W_U32 rlen = o1w_tlv_encode_radio_status(rbuf, (O1W_U32)sizeof(rbuf),
+                                                       a->wdi_shim.hw_radio_on, a->wdi_shim.sw_radio_on);
             if (rlen > 0U && a->wdi_shim.hw_ops && a->wdi_shim.hw_ops->hw_indicate_status) {
                 a->wdi_shim.hw_ops->hw_indicate_status(a, O1W_IND_WDI_RADIO_STATUS, rbuf, rlen);
             }
@@ -5880,9 +5888,10 @@ static O1W_NDIS_STATUS wdi_worker_do_scan(O1_WIFI_ADAPTER *a)
     for (uint32_t i = 0u; i < a->scan_cnt; ++i) {
         SCAN_ENTRY *e = &a->scans[i];
         uint8_t synth[160];
-        /* Always emit clean standards-compliant 802.11 Beacon body (no raw FCS / unsupported HE/EHT IEs) */
-        uint32_t blen = o1w_build_beacon_body(synth, (O1W_U32)sizeof(synth), e->ssid, e->ssid_len,
-                                              e->ch, e->has_rsn ? O1W_TRUE : O1W_FALSE, O1W_FALSE, now_ts);
+        /* Always emit clean standards-compliant 802.11 Beacon body matching AP's real group cipher (TKIP=2 or CCMP=4) */
+        uint8_t grp = (e->rsn.group_cipher == 2u) ? 2u : 4u;
+        uint32_t blen = o1w_build_beacon_body_ex(synth, (O1W_U32)sizeof(synth), e->ssid, e->ssid_len,
+                                                 e->ch, e->has_rsn ? O1W_TRUE : O1W_FALSE, O1W_FALSE, grp, now_ts);
         if (blen < 12u) continue;
         O1W_BSS_DESC desc;
         memset(&desc, 0, sizeof(desc));
@@ -5954,6 +5963,10 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
     int is5g = (ap.ch > 14u);
     uint8_t rf_band = is5g ? 2u : 1u, hw_band = is5g ? 1u : 0u;
     int use_enc = (conn->ucast_cipher != O1W_CIPHER_NONE && conn->ucast_cipher != 0U) ? 1 : (ap.has_rsn ? 1 : 0);
+    uint8_t grp = (ap.rsn.group_cipher == 2u) ? 2u : 4u;
+    wlog_str("wdi_ap ch="); wlog_hex(ap.ch); wlog_str(" grp="); wlog_hex(ap.rsn.group_cipher);
+    wlog_str(" psk="); wlog_hex(ap.rsn.has_psk); wlog_str(" sae="); wlog_hex(ap.rsn.has_sae);
+    wlog_str(" mc="); wlog_hex(conn->mcast_cipher); wlog_str("\r\n"); wlog_flush();
 
     memcpy(a->cur_bssid, ap.bssid, 6u);
     memcpy(a->cur_ssid, ssid, slen); a->cur_ssid[slen] = '\0'; a->cur_ssid_len = slen;
@@ -6057,7 +6070,7 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
         al += conn->extra_ie_len;
     }
     if (use_enc && !extra_has_rsn) {
-        uint8_t rsn_ie[22]; (void)o1_wpa2_build_rsn_ie(rsn_ie, ap.rsn.group_cipher ? ap.rsn.group_cipher : 4u);
+        uint8_t rsn_ie[22]; (void)o1_wpa2_build_rsn_ie(rsn_ie, grp);
         memcpy(as + al, rsn_ie, 22u); al += 22u;
     }
     if (ap.has_ht && al + 28u <= sizeof(as)) {
@@ -6156,7 +6169,8 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
     desc.reassociation     = conn->roam_request;
     desc.auth_algo         = conn->auth_algo ? conn->auth_algo : (use_enc ? O1W_AUTH_RSNA_PSK : O1W_AUTH_OPEN);
     desc.ucast_cipher      = conn->ucast_cipher ? conn->ucast_cipher : (use_enc ? O1W_CIPHER_CCMP : O1W_CIPHER_NONE);
-    desc.mcast_data_cipher = conn->mcast_cipher ? conn->mcast_cipher : desc.ucast_cipher;
+    desc.mcast_data_cipher = conn->mcast_cipher ? conn->mcast_cipher :
+                             (use_enc ? ((grp == 2u) ? O1W_CIPHER_TKIP : O1W_CIPHER_CCMP) : O1W_CIPHER_NONE);
     desc.mcast_mgmt_cipher = O1W_CIPHER_NONE;
     desc.port_authorized   = use_enc ? O1W_FALSE : O1W_TRUE;
     desc.wmm_qos_enabled   = a->use_qos ? O1W_TRUE : O1W_FALSE;
@@ -6169,8 +6183,8 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
     uint8_t synth_bcn[160];
     LONGLONG st_now = 0;
     KeQuerySystemTimePrecise(&st_now);
-    uint32_t synth_bcn_len = o1w_build_beacon_body(synth_bcn, (O1W_U32)sizeof(synth_bcn), ssid, slen,
-                                                   ap.ch, use_enc ? O1W_TRUE : O1W_FALSE, O1W_FALSE, (uint64_t)st_now);
+    uint32_t synth_bcn_len = o1w_build_beacon_body_ex(synth_bcn, (O1W_U32)sizeof(synth_bcn), ssid, slen,
+                                                      ap.ch, use_enc ? O1W_TRUE : O1W_FALSE, O1W_FALSE, grp, (uint64_t)st_now);
     desc.beacon_body = (synth_bcn_len >= 12u) ? synth_bcn : NULL;
     desc.beacon_len  = (synth_bcn_len >= 12u) ? synth_bcn_len : 0u;
 
@@ -6228,9 +6242,12 @@ O1W_NDIS_STATUS o1w_worker_exec_cmd(O1_WIFI_ADAPTER *a, LONG cmd)
         uint8_t bcast[6] = {0xFFu,0xFFu,0xFFu,0xFFu,0xFFu,0xFFu};
         const uint8_t *peer = pw ? (k->has_peer_mac ? k->peer_mac : a->cur_bssid) : bcast;
         uint8_t widx = pw ? (uint8_t)O1_WTBL_AP_IDX : (uint8_t)O1_WTBL_BMC_IDX;
-        int ok = cmd_install_key(a, widx, peer, pw, (uint8_t)k->key_id, k->key_bytes, get_rx_tmp(a));
+        uint8_t cipher = (k->cipher_algo == O1W_CIPHER_TKIP) ? 2u : 4u;
+        uint8_t klen = (cipher == 2u && k->key_len >= 32u) ? 32u : 16u;
+        int ok = cmd_install_key_ex(a, widx, peer, pw, (uint8_t)k->key_id, cipher, k->key_bytes, klen, get_rx_tmp(a));
         if (ok && pw) a->keys_ready = 1;
         wlog_str("wdi_set_key pw="); wlog_hex((uint32_t)pw); wlog_str(" id="); wlog_hex(k->key_id);
+        wlog_str(" c="); wlog_hex(cipher); wlog_str(" kl="); wlog_hex(klen);
         wlog_str(" ok="); wlog_hex((uint32_t)ok); wlog_str("\r\n"); wlog_flush();
         return ok ? O1W_NDIS_STATUS_SUCCESS : O1W_NDIS_STATUS_FAILURE;
     } else if (cmd == 7) { /* hw_del_key */
@@ -6321,6 +6338,8 @@ static O1W_NDIS_STATUS wdi_hw_set_radio(void *hw_ctx, O1W_BOOL on)
         if (a->state == O1WIFI_STATE_CONNECTED) {
             (void)wdi_worker_do_disconnect(a);
         }
+    } else if (a && on) {
+        __atomic_store_n(&a->wdi_abort_scan, 0, __ATOMIC_RELEASE);
     }
     return O1W_NDIS_STATUS_SUCCESS;
 }
@@ -6369,7 +6388,13 @@ static O1W_NDIS_STATUS wdi_hw_tx_8023(void *hw_ctx, O1W_WDI_PORT_ID pid, O1W_WDI
                     wlog_str("wdi_tx d11="); wlog_hex((uint32_t)was_80211);
                     wlog_str(" et="); wlog_hex(wire_et);
                     wlog_str(" ex="); wlog_hex(ex);
-                    wlog_str(" l="); wlog_hex(elen); wlog_str("\r\n");
+                    wlog_str(" l="); wlog_hex(elen);
+                    if (wire_et == 0x888Eu && elen >= 135u && eth[113] == 0x30u) {
+                        uint32_t ki = ((uint32_t)eth[19] << 8) | eth[20];
+                        wlog_str(" ki="); wlog_hex(ki);
+                        wlog_str(" rsn_g="); wlog_hex(eth[120]);
+                    }
+                    wlog_str("\r\n");
                     if (wire_et == 0x888Eu) wlog_flush();
                 }
             }
@@ -6769,7 +6794,7 @@ static const void * volatile g_o1wifi_reloc_anchor = (const void *)&wdi_unload;
 NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject, PUNICODE_STRING RegistryPath)
 {
     if (!g_o1wifi_reloc_anchor) return STATUS_UNSUCCESSFUL;
-    wlog_str("o1wifi_wdi DriverEntry 1.0.2.2 (jinghu)\r\n"); wlog_flush();
+    wlog_str("o1wifi_wdi DriverEntry 1.0.2.5\r\n"); wlog_flush();
     O1W_NDIS_MINIPORT_DRIVER_CHARACTERISTICS mdrv;
     O1W_NDIS_MINIPORT_DRIVER_WDI_CHARACTERISTICS wdi;
     o1w_shim_fill_driver_characteristics(&mdrv, (void *)wdi_unload, (void *)wdi_oid_request,

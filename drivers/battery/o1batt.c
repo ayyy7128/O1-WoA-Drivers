@@ -28,7 +28,13 @@
  * Target Board Profile Selection
  * ========================================================================= */
 
-#if defined(O1BATT_TARGET_DIJUN)
+#if defined(O1BATT_TARGET_VIOLIN)
+#define O1BATT_DEFAULT_BOARD_ID     O1BATT_BOARD_JINGHU
+#define O1BATT_DEFAULT_TOPO         O1BATT_TOPO_DUAL_PARALLEL
+#define O1BATT_STR_DEVICE_NAME      L"O81A_10610mah_120w"
+#define O1BATT_STR_UNIQUE_ID        L"XRNG_O1_VIOLIN_BATT0"
+#define O1BATT_STR_SERIAL           L"O81A-BQ27Z561-01"
+#elif defined(O1BATT_TARGET_DIJUN)
 #define O1BATT_DEFAULT_BOARD_ID     O1BATT_BOARD_DIJUN
 #define O1BATT_DEFAULT_TOPO         O1BATT_TOPO_DIJUN_1S
 #define O1BATT_STR_DEVICE_NAME      L"O2S_6100mah_90w"
