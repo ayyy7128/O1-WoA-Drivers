@@ -5,8 +5,8 @@
  *   - Xiaomi Pad 7 Ultra (jinghu / XRING O1): 8x SmartPA (4x CS35L43 Woofers + 4x CS35L45 Tweeters)
  *   - Xiaomi 15S Pro     (dijun  / XRING O1): 2x SmartPA (2x CS35L43 Stereo Bottom/Top)
  *   - Shared on both: CS47L92 Madera Audio Codec (I2C2 @ 0x1A), HL5281/FSA4480 USB-C Audio Switch
- *     (I2C13 @ 0x42 + PAD_GPIO_111), XRING AUDIF (0xE1310000), ADSP Shared Mem (0x49180000),
- *     DW AXI DMAC (0xED014000), XRING IPC (0xEC011000).
+ *     (I2C13 @ 0x42 + PAD_GPIO_111), XRING ADSP (vote_mng@0xE0106000 + LPIS_ACTRL@0xE1508000),
+ *     PERI_IPC1_NS (0xEC011000, vc_id=0x05), ADSP Shared Mem (0x49180000 / MBX @ 0x49280000).
  *
  * Device path : \\.\O1Audio (\Device\O1Audio <-> \DosDevices\O1Audio)
  */
@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define O1AUDIO_ABI_VERSION             0x00010000u
+#define O1AUDIO_ABI_VERSION             0x00010010u
 
 /* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, Func, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) */
 #define O1AUDIO_CTL_CODE(func)          ((0x00000022u << 16) | ((uint32_t)(func) << 2))
@@ -34,6 +34,7 @@ extern "C" {
 #define IOCTL_O1AUDIO_READ_PCM          O1AUDIO_CTL_CODE(0x816u) /* OUT: int16_t[]           */
 #define IOCTL_O1AUDIO_SELFTEST_TONE     O1AUDIO_CTL_CODE(0x817u) /* IN:  O1AUDIO_TONE_REQ -> OUT: O1AUDIO_TONE_REPLY */
 #define IOCTL_O1AUDIO_GET_WAVERT_INFO   O1AUDIO_CTL_CODE(0x818u) /* OUT: O1AUDIO_WAVERT_INFO */
+#define IOCTL_O1AUDIO_ADSP_BOOT         O1AUDIO_CTL_CODE(0x819u) /* OUT: O1AUDIO_STATUS_INFO (boot ADSP + IPC check) */
 
 #define O1AUDIO_TARGET_ID_JINGHU        1u
 #define O1AUDIO_TARGET_ID_DIJUN         2u
@@ -96,13 +97,14 @@ typedef struct _O1AUDIO_PA_STATUS {
     char     label[8];              /* "B","T" (dijun) or "WUL","WUR","TUL","TUR","WDL","WDR","TDL","TDR" */
     uint32_t devid;                 /* Readback 0x0035A430 / 0x0035A450 */
     uint32_t revid;
+    uint32_t boot_amp_ctrl;         /* Initial AMP_CTRL readback for verification */
     uint8_t  present;               /* 1 if DEVID verified */
     uint8_t  muted;                 /* 1 = muted (ALWAYS 1 at boot & on exit!) */
     uint8_t  amp_enabled;           /* 1 = AMP_EN active */
     uint8_t  analog_gain;           /* Clamped <= MAX_ANALOG_GAIN */
     int32_t  dig_vol_eighth_db;     /* Clamped <= MAX_DIG_EIGHTH_DB, -1024 = mute */
     uint32_t bst_ipk_ma;            /* Clamped <= MAX_BST_IPK_MA */
-    uint32_t fault_flags;           /* IRQ1_STATUS1 OTP/OCP/Short bits */
+    uint32_t fault_flags;           /* IRQ1_STATUS OTP/OCP/Short bits */
 } O1AUDIO_PA_STATUS;
 
 typedef struct _O1AUDIO_STATUS_INFO {
@@ -118,6 +120,12 @@ typedef struct _O1AUDIO_STATUS_INFO {
     uint32_t sample_rate_hz;        /* 48000 */
     uint32_t channels;              /* 2 or 4 */
     uint32_t bits_per_sample;       /* 16 */
+
+    /* PMIC VA rail (mldo7 on jinghu) */
+    uint8_t  va_pwr_reg;            /* SPMI 0x0A18 readback (bit7=enabled) */
+    uint8_t  va_vset_reg;           /* SPMI 0x0A1A readback (0x0F=1800mV) */
+    uint8_t  va_en_ok;              /* 1 if SPMI mldo7 bringup succeeded */
+    uint8_t  _va_pad;
 
     /* SmartPA array */
     uint32_t pa_count;              /* 2 (dijun) or 8 (jinghu) */
@@ -141,11 +149,20 @@ typedef struct _O1AUDIO_STATUS_INFO {
     uint8_t  usbc_sw_status1;       /* reg 0x07 */
     uint32_t usbc_mode;             /* O1AUDIO_USBC_MODE_* */
 
-    /* SoC Audio Subsystem (AUDIF / ADSP / AXI DMAC / IPC) */
-    uint32_t audif_probe_word;      /* Read-only snapshot @ 0xE1310000 */
-    uint32_t adsp_shmem_magic;      /* Read-only snapshot @ 0x49180000 */
-    uint32_t dmac_id_word;          /* Read-only snapshot @ 0xED014000 */
-    uint32_t ipc_status_word;       /* Read-only snapshot @ 0xEC011000 */
+    /* SoC Audio Subsystem (ADSP / IPC / Mailbox / AUDIF) */
+    uint32_t audif_probe_word;
+    uint32_t adsp_shmem_magic;      /* First dword of 0x41680000 ADSP image */
+    uint32_t dmac_id_word;
+    uint32_t ipc_status_word;       /* PERI_IPC1_NS CFG/ID snapshot */
+    uint32_t adsp_power_state;      /* LPIS_ACTRL +0xA0 AUDSYS_POWER_STATE */
+    uint32_t adsp_booted;           /* 1 if ADSP booted & ready */
+    uint32_t adsp_vote_rc;          /* vote_mng mode1 reply word[2] */
+    uint32_t adsp_ipc_tx_cnt;
+    uint32_t adsp_ipc_rx_cnt;
+    uint32_t adsp_last_rsp_cmd;
+    uint32_t adsp_last_rsp_res;
+    uint32_t adsp_smem_r_off;
+    uint32_t adsp_smem_w_off;
 
     /* PCM Render / Capture Ring & DC/Peak Limiter Telemetry */
     uint32_t render_ring_bytes;
@@ -172,7 +189,7 @@ typedef struct _O1AUDIO_VOLUME_REQ {
 
 typedef struct _O1AUDIO_TONE_REQ {
     uint32_t freq_hz;               /* clamped 200..4000 Hz (default 440) */
-    uint32_t duration_ms;           /* clamped 50..2000 ms (default 500) */
+    uint32_t duration_ms;           /* clamped 50..2000 ms (default 800) */
     uint32_t peak_amplitude;        /* clamped <= 4096 (-18 dBFS) */
     uint32_t route;                 /* O1AUDIO_ROUTE_SPEAKER / HEADSET_CC1 / HEADSET_CC2 */
 } O1AUDIO_TONE_REQ;
@@ -183,6 +200,8 @@ typedef struct _O1AUDIO_TONE_REPLY {
     int32_t  dc_mean_sample;        /* verified near 0 (|dc_mean| <= 2) */
     uint32_t auto_muted_after;      /* MUST be 1 */
     int32_t  hw_rc;
+    uint32_t adsp_r_off_delta;      /* Periods actually consumed by ADSP during tone */
+    uint32_t adsp_startup_rsp;      /* 0 = OK, 0xFF = timeout/fail */
 } O1AUDIO_TONE_REPLY;
 
 typedef struct _O1AUDIO_PCM_XFER_REPLY {
@@ -192,7 +211,7 @@ typedef struct _O1AUDIO_PCM_XFER_REPLY {
 } O1AUDIO_PCM_XFER_REPLY;
 
 typedef struct _O1AUDIO_WAVERT_INFO {
-    uint32_t portcls_bound;         /* 0 in Stage-1 pure WDM (no ARM64 portcls.sys sample); 1 in Stage-2 */
+    uint32_t portcls_bound;         /* 0 in Stage-2A WDM; 1 in Stage-2B WaveRT */
     uint32_t render_dma_bytes;
     uint32_t capture_dma_bytes;
     uint64_t render_dma_pa;

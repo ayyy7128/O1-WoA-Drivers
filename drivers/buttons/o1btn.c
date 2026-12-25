@@ -453,7 +453,10 @@ void *memset(void *dst, int v, size_t n)
 #define O1BTN_HID_REPORT_ID_CONSUMER    1u
 #define O1BTN_HID_REPORT_ID_SYSTEM      2u
 #define O1BTN_HID_REPORT_ID_FEATURE     3u
+#define O1BTN_HID_REPORT_ID_KEYBOARD    4u
 #define O1BTN_HID_INPUT_REPORT_BYTES    2u
+#define O1BTN_HID_KBD_REPORT_BYTES      9u
+#define O1BTN_HID_MAX_REPORT_BYTES      9u
 #define O1BTN_HID_FEATURE_REPORT_BYTES  8u
 
 #define O1BTN_HID_CONS_VOL_UP           (1u << 0) /* 0xE9 */
@@ -463,6 +466,10 @@ void *memset(void *dst, int v, size_t n)
 
 #define O1BTN_HID_SYS_POWER_DOWN        (1u << 0) /* 0x81 */
 #define O1BTN_HID_SYS_SLEEP             (1u << 1) /* 0x82 */
+#define O1BTN_HID_SYS_WAKE              (1u << 2) /* 0x83 */
+
+#define O1BTN_HID_KBD_MOD_LGUI          (1u << 3) /* 0x08 = Left Win */
+#define O1BTN_HID_KBD_KEY_L             0x0Fu     /* HID Usage 0x0F = 'L' */
 
 static const UCHAR g_o1btn_report_desc[] = {
     /* --- Top-Level Collection 1: Consumer Control (Report ID 1) --- */
@@ -493,7 +500,7 @@ static const UCHAR g_o1btn_report_desc[] = {
     0xB1, 0x02,                         /*   Feature (Data,Var,Abs) */
     0xC0,                               /* End Collection */
 
-    /* --- Top-Level Collection 2: System Control (Report ID 2) --- */
+    /* --- Top-Level Collection 2: System Control (Report ID 2, matches buttons_violin) --- */
     0x05, 0x01,                         /* Usage Page (Generic Desktop) */
     0x09, 0x80,                         /* Usage (System Control) */
     0xA1, 0x01,                         /* Collection (Application) */
@@ -501,13 +508,40 @@ static const UCHAR g_o1btn_report_desc[] = {
     0x15, 0x00,                         /*   Logical Minimum (0) */
     0x25, 0x01,                         /*   Logical Maximum (1) */
     0x75, 0x01,                         /*   Report Size (1) */
-    0x95, 0x02,                         /*   Report Count (2) */
+    0x95, 0x03,                         /*   Report Count (3) */
     0x09, 0x81,                         /*   Usage (System Power Down) */
     0x09, 0x82,                         /*   Usage (System Sleep) */
+    0x09, 0x83,                         /*   Usage (System Wake Up) */
     0x81, 0x02,                         /*   Input (Data,Var,Abs) */
-    0x75, 0x06,                         /*   Report Size (6) */
+    0x75, 0x05,                         /*   Report Size (5) */
     0x95, 0x01,                         /*   Report Count (1) */
     0x81, 0x03,                         /*   Input (Const,Var,Abs) */
+    0xC0,                               /* End Collection */
+
+    /* --- Top-Level Collection 3: Standard HID Keyboard (Report ID 4, 9B input for Win+L Lock!) --- */
+    0x05, 0x01,                         /* Usage Page (Generic Desktop) */
+    0x09, 0x06,                         /* Usage (Keyboard) */
+    0xA1, 0x01,                         /* Collection (Application) */
+    0x85, O1BTN_HID_REPORT_ID_KEYBOARD, /*   Report ID (4) */
+    0x05, 0x07,                         /*   Usage Page (Keyboard/Keypad) */
+    0x19, 0xE0,                         /*   Usage Minimum (Left Control) */
+    0x29, 0xE7,                         /*   Usage Maximum (Right GUI) */
+    0x15, 0x00,                         /*   Logical Minimum (0) */
+    0x25, 0x01,                         /*   Logical Maximum (1) */
+    0x75, 0x01,                         /*   Report Size (1) */
+    0x95, 0x08,                         /*   Report Count (8) */
+    0x81, 0x02,                         /*   Input (Data,Var,Abs) -- Modifiers */
+    0x75, 0x08,                         /*   Report Size (8) */
+    0x95, 0x01,                         /*   Report Count (1) */
+    0x81, 0x03,                         /*   Input (Const,Var,Abs) -- Reserved */
+    0x15, 0x00,                         /*   Logical Minimum (0) */
+    0x25, 0x65,                         /*   Logical Maximum (101) */
+    0x05, 0x07,                         /*   Usage Page (Keyboard/Keypad) */
+    0x19, 0x00,                         /*   Usage Minimum (0) */
+    0x29, 0x65,                         /*   Usage Maximum (101) */
+    0x75, 0x08,                         /*   Report Size (8) */
+    0x95, 0x06,                         /*   Report Count (6) */
+    0x81, 0x00,                         /*   Input (Data,Array,Abs) -- 6-key array */
     0xC0                                /* End Collection */
 };
 
@@ -536,7 +570,7 @@ static const UCHAR g_o1btn_report_desc[] = {
 
 #define O1BTN_DEFAULT_POLL_MS           20u
 #define O1BTN_DEFAULT_LONG_PRESS_MS     1200u
-#define O1BTN_STUCK_GUARD_MS            4000u
+#define O1BTN_STUCK_GUARD_MS            8000u
 #define O1BTN_DEBOUNCE_SAMPLES          2u
 #define O1BTN_MAX_EVENTS_PER_TICK       4u
 
@@ -649,7 +683,8 @@ static int o1btn_decode_status3(uint8_t status3, uint8_t *out_mask, uint8_t *out
 }
 
 typedef struct _O1BTN_HID_REPORT {
-    uint8_t bytes[O1BTN_HID_INPUT_REPORT_BYTES];
+    uint8_t len;
+    uint8_t bytes[O1BTN_HID_MAX_REPORT_BYTES];
 } O1BTN_HID_REPORT;
 
 typedef struct _O1BTN_LOGIC {
@@ -659,6 +694,8 @@ typedef struct _O1BTN_LOGIC {
     uint8_t  pending_count;
     uint8_t  stable_mask;
     uint8_t  prev_consumer_bits;
+    uint8_t  prev_sys_bits;
+    uint8_t  kbd_release_ticks;     /* >0 while Win+L lock chord is held (auto-releases cleanly!) */
     uint8_t  chord_mute_latched;
     uint8_t  pwr_long_fired;
     uint8_t  pwr_stuck_logged;
@@ -678,12 +715,13 @@ typedef struct _O1BTN_LOGIC {
     uint32_t pwr_short_cnt;
     uint32_t pwr_long_cnt;
     uint32_t pwr_stuck_suppressed_cnt;
+    uint32_t slide_event_seq;       /* Incremented once per long-press -> wakes SlideToShutDown helper */
 } O1BTN_LOGIC;
 
 static void o1btn_logic_init(O1BTN_LOGIC *st)
 {
     o1btn_memzero(st, sizeof(*st));
-    st->pwr_mode          = O1BTN_PWR_MODE_SAFE_SLEEP;
+    st->pwr_mode          = O1BTN_PWR_MODE_SMART_LOCK_SHUTDOWN;
     st->poll_interval_ms  = O1BTN_DEFAULT_POLL_MS;
     st->long_press_ms     = O1BTN_DEFAULT_LONG_PRESS_MS;
     st->chord_mute_enable = 1u;
@@ -692,8 +730,21 @@ static void o1btn_logic_init(O1BTN_LOGIC *st)
 static void o1btn_emit_rep(O1BTN_HID_REPORT *out, uint32_t *cnt, uint32_t cap, uint8_t rep_id, uint8_t bits)
 {
     if (*cnt >= cap) return;
+    o1btn_memzero(&out[*cnt], sizeof(out[*cnt]));
+    out[*cnt].len      = O1BTN_HID_INPUT_REPORT_BYTES;
     out[*cnt].bytes[0] = rep_id;
     out[*cnt].bytes[1] = bits;
+    (*cnt)++;
+}
+
+static void o1btn_emit_kbd_rep(O1BTN_HID_REPORT *out, uint32_t *cnt, uint32_t cap, uint8_t mods, uint8_t key0)
+{
+    if (*cnt >= cap) return;
+    o1btn_memzero(&out[*cnt], sizeof(out[*cnt]));
+    out[*cnt].len      = O1BTN_HID_KBD_REPORT_BYTES;
+    out[*cnt].bytes[0] = O1BTN_HID_REPORT_ID_KEYBOARD;
+    out[*cnt].bytes[1] = mods;
+    out[*cnt].bytes[3] = key0;
     (*cnt)++;
 }
 
@@ -783,7 +834,15 @@ static uint32_t o1btn_logic_step(
         }
     }
 
-    /* --- 2. Power Key Short / Long Press & Anti-Accidental-Shutdown Guard (Report ID 2) --- */
+    /* Auto-release timed Win+L Lock Screen keyboard pulse cleanly after 40ms (2 ticks) */
+    if (st->kbd_release_ticks > 0u) {
+        st->kbd_release_ticks--;
+        if (st->kbd_release_ticks == 0u) {
+            o1btn_emit_kbd_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK, 0x00u, 0x00u);
+        }
+    }
+
+    /* --- 2. Power Key Handling (Smart Lock on short press + Clean Shutdown on long press) --- */
     if (rising & O1BTN_MASK_POWER) {
         st->pwr_hold_ms = 0u;
         st->pwr_long_fired = 0u;
@@ -793,37 +852,47 @@ static uint32_t o1btn_logic_step(
     if (cur & O1BTN_MASK_POWER) {
         if (st->pwr_hold_ms < 60000u) st->pwr_hold_ms += delta_ms;
 
-        /* Stuck-key guard (>= 4000ms): suppress repeated shutdown triggers */
+        /* Stuck-key guard (>= 8000ms): auto-release latched 0x81 so a jammed switch never sticks */
         if (st->pwr_hold_ms >= O1BTN_STUCK_GUARD_MS) {
             if (!st->pwr_stuck_logged) {
                 st->pwr_stuck_logged = 1u;
                 st->pwr_stuck_suppressed_cnt++;
+                if (st->prev_sys_bits != 0u) {
+                    o1btn_emit_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
+                                   O1BTN_HID_REPORT_ID_SYSTEM, 0x00u);
+                    st->prev_sys_bits = 0u;
+                }
             }
         } else if (!st->pwr_long_fired && st->pwr_hold_ms >= st->long_press_ms) {
             st->pwr_long_fired = 1u;
             st->pwr_long_cnt++;
-            if (st->pwr_mode == O1BTN_PWR_MODE_ALLOW_POWER_DOWN) {
-                /* Emit momentary System Power Down (0x81) press + release */
-                o1btn_emit_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
-                               O1BTN_HID_REPORT_ID_SYSTEM, O1BTN_HID_SYS_POWER_DOWN);
-                o1btn_emit_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
-                               O1BTN_HID_REPORT_ID_SYSTEM, 0x00u);
+            if (st->pwr_mode == O1BTN_PWR_MODE_SMART_LOCK_SLIDE) {
+                /* Long press (>= 1.2s): NEVER force direct 0x81 shutdown; signal SlideToShutDown UI! */
+                st->slide_event_seq++;
             }
-            /* In SAFE_SLEEP mode: long press NEVER triggers accidental shutdown! */
         }
     }
 
     if (falling & O1BTN_MASK_POWER) {
         if (!st->pwr_long_fired && st->pwr_hold_ms >= 20u && st->pwr_hold_ms < st->long_press_ms) {
             st->pwr_short_cnt++;
-            if (st->pwr_mode == O1BTN_PWR_MODE_SAFE_SLEEP ||
-                st->pwr_mode == O1BTN_PWR_MODE_ALLOW_POWER_DOWN) {
-                /* Short press emits Safe System Sleep (0x82) momentary pulse (never hard power off) */
+            if (st->pwr_mode == O1BTN_PWR_MODE_SMART_LOCK_SHUTDOWN) {
+                /* Short press (< 1.2s): emit Win+L (Left GUI + 'L') -> instant Lock Screen / Wake Display! */
+                o1btn_emit_kbd_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
+                                   O1BTN_HID_KBD_MOD_LGUI, O1BTN_HID_KBD_KEY_L);
+                st->kbd_release_ticks = 2u; /* Hold 40ms then auto-release cleanly (0 Start Menu popups!) */
+            } else if (st->pwr_mode == O1BTN_PWR_MODE_SAFE_SLEEP) {
+                /* Optional legacy mode: short press emits System Sleep (0x82) momentary pulse */
                 o1btn_emit_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
                                O1BTN_HID_REPORT_ID_SYSTEM, O1BTN_HID_SYS_SLEEP);
                 o1btn_emit_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
                                O1BTN_HID_REPORT_ID_SYSTEM, 0x00u);
             }
+        }
+        if (st->prev_sys_bits != 0u) {
+            o1btn_emit_rep(out_reps, &nrep, O1BTN_MAX_EVENTS_PER_TICK,
+                           O1BTN_HID_REPORT_ID_SYSTEM, 0x00u);
+            st->prev_sys_bits = 0u;
         }
         st->pwr_hold_ms = 0u;
         st->pwr_long_fired = 0u;
@@ -863,7 +932,7 @@ static int o1btn_build_inject_reports(
         bits   = O1BTN_HID_SYS_SLEEP;
         break;
     case O1BTN_INJECT_SYS_POWER_DOWN:
-        if (pwr_mode != O1BTN_PWR_MODE_ALLOW_POWER_DOWN || req->safety_magic != O1BTN_POWER_DOWN_MAGIC) {
+        if (pwr_mode != O1BTN_PWR_MODE_NATIVE_POWER_BTN || req->safety_magic != O1BTN_POWER_DOWN_MAGIC) {
             return -2; /* Blocked to prevent accidental shutdown! */
         }
         rep_id = O1BTN_HID_REPORT_ID_SYSTEM;
@@ -872,8 +941,12 @@ static int o1btn_build_inject_reports(
     default:
         return -1;
     }
+    o1btn_memzero(press_rep, sizeof(*press_rep));
+    o1btn_memzero(rel_rep, sizeof(*rel_rep));
+    press_rep->len      = O1BTN_HID_INPUT_REPORT_BYTES;
     press_rep->bytes[0] = rep_id;
     press_rep->bytes[1] = bits;
+    rel_rep->len        = O1BTN_HID_INPUT_REPORT_BYTES;
     rel_rep->bytes[0]   = rep_id;
     rel_rep->bytes[1]   = 0x00u;
     return 0;
@@ -887,6 +960,7 @@ static int o1btn_build_inject_reports(
 
 #define O1BTN_REPORT_Q_SIZE   32u
 #define O1BTN_PENDING_IRP_MAX 8u
+#define O1BTN_WAIT_IRP_MAX    4u
 
 typedef struct _O1BTN_EXT {
     ULONG_PTR      Lock;
@@ -910,12 +984,14 @@ typedef struct _O1BTN_EXT {
     uint32_t       SpmiReadOkCnt;
     uint32_t       SpmiReadErrCnt;
 
-    IRP           *PendingIrps[O1BTN_PENDING_IRP_MAX];
-    uint32_t       PendingCount;
-    uint8_t        ReportRing[O1BTN_REPORT_Q_SIZE][O1BTN_HID_INPUT_REPORT_BYTES];
-    uint32_t       RingHead;
-    uint32_t       RingTail;
-    uint32_t       RingCount;
+    IRP             *PendingIrps[O1BTN_PENDING_IRP_MAX];
+    uint32_t         PendingCount;
+    IRP             *WaitIrps[O1BTN_WAIT_IRP_MAX];
+    uint32_t         WaitCount;
+    O1BTN_HID_REPORT ReportRing[O1BTN_REPORT_Q_SIZE];
+    uint32_t         RingHead;
+    uint32_t         RingTail;
+    uint32_t         RingCount;
 
     volatile uint32_t HidDescCnt;
     volatile uint32_t HidRdescCnt;
@@ -1107,9 +1183,9 @@ static void o1btn_cancel_read_irp(DEVICE_OBJECT *dev, IRP *irp)
     IofCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
-static void o1btn_deliver_report(O1BTN_EXT *ext, const uint8_t rep[O1BTN_HID_INPUT_REPORT_BYTES])
+static void o1btn_deliver_report(O1BTN_EXT *ext, const O1BTN_HID_REPORT *rep)
 {
-    if (!ext || !rep) return;
+    if (!ext || !rep || rep->len == 0u || rep->len > O1BTN_HID_MAX_REPORT_BYTES) return;
     IRP *complete_irp = NULL;
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
     while (ext->PendingCount > 0) {
@@ -1128,7 +1204,7 @@ static void o1btn_deliver_report(O1BTN_EXT *ext, const uint8_t rep[O1BTN_HID_INP
             ext->RingHead = (ext->RingHead + 1u) % O1BTN_REPORT_Q_SIZE;
             ext->RingCount--;
         }
-        o1btn_memcpy(ext->ReportRing[ext->RingTail], rep, O1BTN_HID_INPUT_REPORT_BYTES);
+        ext->ReportRing[ext->RingTail] = *rep;
         ext->RingTail = (ext->RingTail + 1u) % O1BTN_REPORT_Q_SIZE;
         ext->RingCount++;
         __atomic_fetch_add(&ext->HidQueueCnt, 1u, __ATOMIC_RELAXED);
@@ -1138,10 +1214,10 @@ static void o1btn_deliver_report(O1BTN_EXT *ext, const uint8_t rep[O1BTN_HID_INP
     if (complete_irp) {
         IO_STACK_LOCATION *sp = complete_irp->Tail.Overlay.CurrentStackLocation;
         ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
-        if (complete_irp->UserBuffer && out_len >= O1BTN_HID_INPUT_REPORT_BYTES) {
-            o1btn_memcpy(complete_irp->UserBuffer, rep, O1BTN_HID_INPUT_REPORT_BYTES);
+        if (complete_irp->UserBuffer && out_len >= rep->len) {
+            o1btn_memcpy(complete_irp->UserBuffer, rep->bytes, rep->len);
             complete_irp->IoStatus.Status = STATUS_SUCCESS;
-            complete_irp->IoStatus.Information = O1BTN_HID_INPUT_REPORT_BYTES;
+            complete_irp->IoStatus.Information = rep->len;
             __atomic_fetch_add(&ext->HidDeliverCnt, 1u, __ATOMIC_RELAXED);
         } else {
             complete_irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
@@ -1149,6 +1225,68 @@ static void o1btn_deliver_report(O1BTN_EXT *ext, const uint8_t rep[O1BTN_HID_INP
         }
         IofCompleteRequest(complete_irp, IO_KEYBOARD_INCREMENT);
     }
+}
+
+/* ---------- Cancel-Safe SlideToShutDown Waiter Queue ---------- */
+
+static void o1btn_cancel_wait_irp(DEVICE_OBJECT *dev, IRP *irp)
+{
+    (void)dev;
+    IoReleaseCancelSpinLock(irp->CancelIrql);
+
+    O1BTN_EXT *ext = g_ActiveExt;
+    if (ext) {
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+        for (uint32_t i = 0; i < ext->WaitCount; ++i) {
+            if (ext->WaitIrps[i] == irp) {
+                for (uint32_t j = i + 1u; j < ext->WaitCount; ++j)
+                    ext->WaitIrps[j - 1u] = ext->WaitIrps[j];
+                ext->WaitCount--;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&ext->Lock, irql);
+    }
+
+    irp->IoStatus.Status = STATUS_CANCELLED;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+}
+
+static uint32_t o1btn_notify_waiters(O1BTN_EXT *ext, uint32_t event_id, uint32_t seq, uint32_t hold_ms)
+{
+    if (!ext) return 0u;
+    IRP *ready[O1BTN_WAIT_IRP_MAX];
+    uint32_t n = 0u;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+    for (uint32_t i = 0u; i < ext->WaitCount; ++i) {
+        IRP *cand = ext->WaitIrps[i];
+        if (__atomic_exchange_n(&cand->CancelRoutine, NULL, __ATOMIC_ACQ_REL) != NULL) {
+            ready[n++] = cand;
+        }
+    }
+    ext->WaitCount = 0u;
+    KeReleaseSpinLock(&ext->Lock, irql);
+
+    O1BTN_EVENT_OUT out_ev;
+    out_ev.event_id = event_id;
+    out_ev.seq      = seq;
+    out_ev.hold_ms  = hold_ms;
+    out_ev.reserved = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        IO_STACK_LOCATION *sp = ready[i]->Tail.Overlay.CurrentStackLocation;
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (ready[i]->AssociatedIrp.SystemBuffer && out_len >= sizeof(O1BTN_EVENT_OUT)) {
+            o1btn_memcpy(ready[i]->AssociatedIrp.SystemBuffer, &out_ev, sizeof(out_ev));
+            ready[i]->IoStatus.Status = STATUS_SUCCESS;
+            ready[i]->IoStatus.Information = sizeof(out_ev);
+        } else {
+            ready[i]->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+            ready[i]->IoStatus.Information = 0;
+        }
+        IofCompleteRequest(ready[i], IO_KEYBOARD_INCREMENT);
+    }
+    return n;
 }
 
 /* ---------- Polling Worker Thread (SPMI CH1 -> Debouncer -> HID Reports) ---------- */
@@ -1159,7 +1297,7 @@ static void o1btn_worker(PVOID ctx)
     o1btn_load_reg_params(ext);
 
     ext->SpmiVa = (volatile uint8_t *)MmMapIoSpace((LONGLONG)O1BTN_SPMI_PHYS, O1BTN_SPMI_SIZE, 0);
-    o1btn_log_str(ext, "o1btn (" O1BTN_TAG_STR ") start spmi_va=");
+    o1btn_log_str(ext, "o1btn (" O1BTN_TAG_STR " v1.0.0.4) start spmi_va=");
     o1btn_log_hex(ext, (uint64_t)(ULONG_PTR)ext->SpmiVa, 16);
     o1btn_log_str(ext, " pwr_mode=");
     o1btn_log_dec(ext, (int64_t)ext->Logic.pwr_mode);
@@ -1204,9 +1342,23 @@ static void o1btn_worker(PVOID ctx)
     o1btn_log_flush(ext);
 
     uint32_t logged_ev = 0u;
+    uint32_t mutex_retry_ticks = 0u;
+    uint32_t last_slide_seq = ext->Logic.slide_event_seq;
     while (!__atomic_load_n(&ext->StopFlag, __ATOMIC_ACQUIRE)) {
         uint32_t poll_ms = ext->Logic.poll_interval_ms;
         if (poll_ms < 10u || poll_ms > 100u) poll_ms = O1BTN_DEFAULT_POLL_MS;
+
+        /* Lazy O1SpmiFfaSync acquisition once \BaseNamedObjects exists after early boot */
+        if (!ext->SpmiFfaEvent && (++mutex_retry_ticks >= 100u)) {
+            mutex_retry_ticks = 0u;
+            UNICODE_STRING ev_name;
+            RtlInitUnicodeString(&ev_name, L"\\BaseNamedObjects\\O1SpmiFfaSync");
+            ext->SpmiFfaEvent = IoCreateSynchronizationEvent(&ev_name, &ext->SpmiFfaEventHandle);
+            if (ext->SpmiFfaEvent) {
+                o1btn_log_str(ext, "SPMI_MUTEX_OK O1SpmiFfaSync acquired\r\n");
+                o1btn_log_flush(ext);
+            }
+        }
 
         if (ext->SpmiVa) {
             uint8_t stat3 = 0u;
@@ -1220,11 +1372,27 @@ static void o1btn_worker(PVOID ctx)
                 uint32_t nrep = o1btn_logic_step(&ext->Logic, stat3, poll_ms, reps,
                                                  &ext->LastRawMask, &ext->LastChgDet);
                 for (uint32_t i = 0u; i < nrep; ++i) {
-                    o1btn_deliver_report(ext, reps[i].bytes);
-                    if (logged_ev < 24u) {
+                    o1btn_deliver_report(ext, &reps[i]);
+                    if (logged_ev < 64u) {
                         o1btn_log_str(ext, "HID_EV#"); o1btn_log_dec(ext, (int64_t)logged_ev);
                         o1btn_log_str(ext, " id="); o1btn_log_dec(ext, reps[i].bytes[0]);
-                        o1btn_log_str(ext, " bits="); o1btn_log_hex(ext, reps[i].bytes[1], 2);
+                        o1btn_log_str(ext, " b1="); o1btn_log_hex(ext, reps[i].bytes[1], 2);
+                        if (reps[i].len >= 4u) {
+                            o1btn_log_str(ext, " k0="); o1btn_log_hex(ext, reps[i].bytes[3], 2);
+                        }
+                        o1btn_log_str(ext, " s3="); o1btn_log_hex(ext, stat3, 2);
+                        o1btn_log_str(ext, "\r\n");
+                        logged_ev++;
+                        o1btn_log_flush(ext);
+                    }
+                }
+                if (ext->Logic.slide_event_seq != last_slide_seq) {
+                    last_slide_seq = ext->Logic.slide_event_seq;
+                    uint32_t woken = o1btn_notify_waiters(ext, O1BTN_EVENT_SLIDE_SHUTDOWN,
+                                                          last_slide_seq, ext->Logic.pwr_hold_ms);
+                    if (logged_ev < 64u) {
+                        o1btn_log_str(ext, "PWR_LONG_SLIDE seq="); o1btn_log_dec(ext, (int64_t)last_slide_seq);
+                        o1btn_log_str(ext, " woken="); o1btn_log_dec(ext, (int64_t)woken);
                         o1btn_log_str(ext, " s3="); o1btn_log_hex(ext, stat3, 2);
                         o1btn_log_str(ext, "\r\n");
                         logged_ev++;
@@ -1236,6 +1404,26 @@ static void o1btn_worker(PVOID ctx)
             }
         }
         o1btn_sleep_ms(poll_ms);
+    }
+
+    /* Cleanly release any latched keys before worker exits */
+    if (ext->Logic.prev_consumer_bits != 0u) {
+        O1BTN_HID_REPORT rel; o1btn_memzero(&rel, sizeof(rel));
+        rel.len = O1BTN_HID_INPUT_REPORT_BYTES; rel.bytes[0] = O1BTN_HID_REPORT_ID_CONSUMER;
+        o1btn_deliver_report(ext, &rel);
+        ext->Logic.prev_consumer_bits = 0u;
+    }
+    if (ext->Logic.prev_sys_bits != 0u) {
+        O1BTN_HID_REPORT rel; o1btn_memzero(&rel, sizeof(rel));
+        rel.len = O1BTN_HID_INPUT_REPORT_BYTES; rel.bytes[0] = O1BTN_HID_REPORT_ID_SYSTEM;
+        o1btn_deliver_report(ext, &rel);
+        ext->Logic.prev_sys_bits = 0u;
+    }
+    if (ext->Logic.kbd_release_ticks > 0u) {
+        O1BTN_HID_REPORT rel; o1btn_memzero(&rel, sizeof(rel));
+        rel.len = O1BTN_HID_KBD_REPORT_BYTES; rel.bytes[0] = O1BTN_HID_REPORT_ID_KEYBOARD;
+        o1btn_deliver_report(ext, &rel);
+        ext->Logic.kbd_release_ticks = 0u;
     }
 
     if (ext->SpmiVa) {
@@ -1302,7 +1490,7 @@ static void o1btn_stop_worker(O1BTN_EXT *ext)
         ext->WorkerThreadObj = NULL;
     }
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
-    IRP *to_cancel[O1BTN_PENDING_IRP_MAX];
+    IRP *to_cancel[O1BTN_PENDING_IRP_MAX + O1BTN_WAIT_IRP_MAX];
     uint32_t n = 0;
     for (uint32_t i = 0; i < ext->PendingCount; ++i) {
         IRP *irp = ext->PendingIrps[i];
@@ -1311,6 +1499,13 @@ static void o1btn_stop_worker(O1BTN_EXT *ext)
         }
     }
     ext->PendingCount = 0;
+    for (uint32_t i = 0; i < ext->WaitCount; ++i) {
+        IRP *irp = ext->WaitIrps[i];
+        if (__atomic_exchange_n(&irp->CancelRoutine, NULL, __ATOMIC_ACQ_REL) != NULL) {
+            to_cancel[n++] = irp;
+        }
+    }
+    ext->WaitCount = 0;
     KeReleaseSpinLock(&ext->Lock, irql);
     for (uint32_t i = 0; i < n; ++i) {
         to_cancel[i]->IoStatus.Status = STATUS_CANCELLED;
@@ -1489,12 +1684,18 @@ static NTSTATUS o1btn_dispatch_internal_ioctl(DEVICE_OBJECT *dev, IRP *irp)
         }
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
         if (ext->RingCount > 0) {
-            o1btn_memcpy(irp->UserBuffer, ext->ReportRing[ext->RingHead], O1BTN_HID_INPUT_REPORT_BYTES);
+            O1BTN_HID_REPORT r = ext->ReportRing[ext->RingHead];
+            if (out_len < r.len) {
+                KeReleaseSpinLock(&ext->Lock, irql);
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            o1btn_memcpy(irp->UserBuffer, r.bytes, r.len);
             ext->RingHead = (ext->RingHead + 1u) % O1BTN_REPORT_Q_SIZE;
             ext->RingCount--;
             KeReleaseSpinLock(&ext->Lock, irql);
             __atomic_fetch_add(&ext->HidDeliverCnt, 1u, __ATOMIC_RELAXED);
-            info = O1BTN_HID_INPUT_REPORT_BYTES;
+            info = r.len;
             st = STATUS_SUCCESS;
             break;
         }
@@ -1635,9 +1836,9 @@ static NTSTATUS o1btn_cdo_device_control(DEVICE_OBJECT *dev, IRP *irp)
                 uint32_t hold = req->hold_ms;
                 if (hold < 20u) hold = 20u;
                 if (hold > 300u) hold = 300u;
-                o1btn_deliver_report(ext, p_rep.bytes);
+                o1btn_deliver_report(ext, &p_rep);
                 o1btn_sleep_ms(hold);
-                o1btn_deliver_report(ext, r_rep.bytes);
+                o1btn_deliver_report(ext, &r_rep);
                 __atomic_fetch_add(&ext->InjectCnt, 1u, __ATOMIC_RELAXED);
                 st = STATUS_SUCCESS;
             } else if (rc == -2) {
@@ -1655,6 +1856,33 @@ static NTSTATUS o1btn_cdo_device_control(DEVICE_OBJECT *dev, IRP *irp)
         ext->Logic.pwr_long_cnt      = 0u;
         ext->Logic.pwr_stuck_suppressed_cnt = 0u;
         st = STATUS_SUCCESS;
+    } else if (code == IOCTL_O1BTN_WAIT_EVENT) {
+        if (!buf || out_len < sizeof(O1BTN_EVENT_OUT)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+            if (__atomic_load_n(&ext->StopFlag, __ATOMIC_ACQUIRE) || ext->WaitCount >= O1BTN_WAIT_IRP_MAX) {
+                KeReleaseSpinLock(&ext->Lock, irql);
+                st = STATUS_INSUFFICIENT_RESOURCES;
+            } else {
+                sp->Control |= 0x01u;
+                __atomic_store_n(&irp->CancelRoutine, o1btn_cancel_wait_irp, __ATOMIC_RELEASE);
+                if (irp->Cancel) {
+                    if (__atomic_exchange_n(&irp->CancelRoutine, NULL, __ATOMIC_ACQ_REL) != NULL) {
+                        KeReleaseSpinLock(&ext->Lock, irql);
+                        st = STATUS_CANCELLED;
+                    } else {
+                        ext->WaitIrps[ext->WaitCount++] = irp;
+                        KeReleaseSpinLock(&ext->Lock, irql);
+                        return STATUS_PENDING;
+                    }
+                } else {
+                    ext->WaitIrps[ext->WaitCount++] = irp;
+                    KeReleaseSpinLock(&ext->Lock, irql);
+                    return STATUS_PENDING;
+                }
+            }
+        }
     }
 
     irp->IoStatus.Status = st;

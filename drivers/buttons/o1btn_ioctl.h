@@ -29,6 +29,11 @@ extern "C" {
 #define IOCTL_O1BTN_SET_CONFIG      O1BTN_CTL_CODE(0x801u) /* IN:  O1BTN_CONFIG_REQ  */
 #define IOCTL_O1BTN_INJECT_KEY      O1BTN_CTL_CODE(0x802u) /* IN:  O1BTN_INJECT_REQ  */
 #define IOCTL_O1BTN_RESET_COUNTERS  O1BTN_CTL_CODE(0x803u) /* none */
+#define IOCTL_O1BTN_WAIT_EVENT      O1BTN_CTL_CODE(0x804u) /* OUT: O1BTN_EVENT_OUT (blocking cancel-safe wait) */
+
+/* Event IDs returned by IOCTL_O1BTN_WAIT_EVENT */
+#define O1BTN_EVENT_NONE            0u
+#define O1BTN_EVENT_SLIDE_SHUTDOWN  1u /* Power button long-press -> invoke SlideToShutDown.exe */
 
 /* Target board IDs */
 #define O1BTN_TARGET_ID_JINGHU      1u
@@ -40,10 +45,13 @@ extern "C" {
 #define O1BTN_MASK_POWER            (1u << 2)
 #define O1BTN_MASK_MUTE_CHORD       (1u << 3)
 
-/* Power button safety policy (prevents accidental shutdown!) */
-#define O1BTN_PWR_MODE_SAFE_SLEEP       0u /* Default: short press -> System Sleep (0x82); long press -> log only, NO shutdown */
-#define O1BTN_PWR_MODE_ALLOW_POWER_DOWN 1u /* Short press -> System Sleep (0x82); 1.2s..4s hold -> System Power Down (0x81) */
-#define O1BTN_PWR_MODE_DISABLED         2u /* Telemetry only; emit zero System Control HID reports */
+/* Power button policy (mode 0 = Smart Lock + SlideToShutDown for no-S3/no-AOAC Win11 ARM64 tablets!) */
+#define O1BTN_PWR_MODE_SMART_LOCK_SLIDE    0u /* Default: short press -> Win+L Lock; long press (>=1.2s) -> SlideToShutDown */
+#define O1BTN_PWR_MODE_SMART_LOCK_SHUTDOWN 0u /* Compatibility alias for default mode 0 */
+#define O1BTN_PWR_MODE_NATIVE_POWER_BTN    0u /* Compatibility alias for default mode 0 */
+#define O1BTN_PWR_MODE_ALLOW_POWER_DOWN    0u /* Compatibility alias */
+#define O1BTN_PWR_MODE_SAFE_SLEEP          1u /* Optional: short press -> System Sleep (0x82); long press -> log only */
+#define O1BTN_PWR_MODE_DISABLED            2u /* Telemetry only; emit zero System Control/Lock HID reports */
 
 /* Synthetic test key IDs for IOCTL_O1BTN_INJECT_KEY */
 #define O1BTN_INJECT_VOL_UP         1u /* Consumer 0xE9 press+release -> triggers Win11 native Volume OSD */
@@ -108,6 +116,13 @@ typedef struct _O1BTN_INJECT_REQ {
     uint32_t hold_ms;               /* clamped 20..300 ms */
     uint32_t safety_magic;          /* required only for O1BTN_INJECT_SYS_POWER_DOWN */
 } O1BTN_INJECT_REQ;
+
+typedef struct _O1BTN_EVENT_OUT {
+    uint32_t event_id;              /* O1BTN_EVENT_* */
+    uint32_t seq;                   /* Monotonic sequence counter */
+    uint32_t hold_ms;               /* Button hold duration in ms */
+    uint32_t reserved;
+} O1BTN_EVENT_OUT;
 
 #ifdef __cplusplus
 }

@@ -1,20 +1,5 @@
 /*
- * o1audioctl.c — Native ARM64 Windows CLI & Hardware Self-Test Tool for o1audio.sys
- *
- * Modes:
- *   o1audioctl.exe [--status]           Dump full SmartPA / CS47L92 / HL5281 / AUDIF / PCM status
- *   o1audioctl.exe --probe              Re-probe all I2C SmartPAs, Codec, USB-C Switch & AUDIF safely
- *   o1audioctl.exe --selftest-tone      Safe -18 dBFS soft-ramped 440Hz sine test (auto-mutes after!)
- *   o1audioctl.exe --mute               Mute & power-down all SmartPAs immediately
- *   o1audioctl.exe --emergency-mute     Emergency mute + zero PCM ring buffers
- *   o1audioctl.exe --route-speaker      Enable speaker path at safe -18 dB (tweeters locked muted!)
- *   o1audioctl.exe --route-headset-cc1  Switch HL5281 BBM to Analog Audio CC1 + CS47L92 HPOUT1
- *   o1audioctl.exe --route-headset-cc2  Switch HL5281 BBM to Analog Audio CC2 + CS47L92 HPOUT1
- *   o1audioctl.exe --route-usb          Restore HL5281 to USB2 default passthrough (0x18)
- *   o1audioctl.exe --mic-main           Route CS47L92 main mic (IN1L -> AIF1TX1..4)
- *   o1audioctl.exe --mic-array          Route CS47L92 quad mic array (IN1L/1R/2L/2R)
- *   o1audioctl.exe --mic-off            Power down CS47L92 MICBIAS & ADC capture
- *   o1audioctl.exe --wavert             Print WaveRT DMA ring geometry & physical addresses
+ * o1audioctl.c — Native ARM64 Windows CLI & Hardware Self-Test Tool for o1audio.sys (v1.0.1.0)
  */
 
 #include <stddef.h>
@@ -113,12 +98,16 @@ static int wcmd_has(const WCHAR *w, const char *needle) {
 }
 
 static void print_status(const O1AUDIO_STATUS_INFO *s) {
-    out_str("=== XRING O1 Audio Pipeline Status (o1audio.sys) ===\r\n");
+    out_str("=== XRING O1 Audio Pipeline Status (o1audio.sys v1.0.1.0) ===\r\n");
     out_str("  ABI="); out_hex(s->abi_version, 8);
     out_str("  Target="); out_str(s->target_id == O1AUDIO_TARGET_ID_DIJUN ? "dijun (15S Pro, 2x CS35L43)" : "jinghu (Pad 7 Ultra, 4x CS35L43 + 4x CS35L45)");
     out_str("\r\n");
-    out_str("  HW Mapped="); out_i64(s->hw_mapped);
+    out_str("  PMIC MLDO7 (1.8V VA): ok="); out_i64(s->va_en_ok);
+    out_str(" pwr="); out_hex(s->va_pwr_reg, 2);
+    out_str(" vset="); out_hex(s->va_vset_reg, 2);
     out_str("  I2C Clks="); out_hex(s->i2c_clk_mask, 4);
+    out_str("\r\n");
+    out_str("  HW Mapped="); out_i64(s->hw_mapped);
     out_str("  Route="); out_i64(s->active_route);
     out_str("  Mic="); out_i64(s->active_mic);
     out_str("  MasterMuted="); out_i64(s->master_muted);
@@ -138,39 +127,33 @@ static void print_status(const O1AUDIO_STATUS_INFO *s) {
         out_str(p->chip_type == O1AUDIO_PA_CS35L45_TWEETER ? " CS35L45(TWT)" : " CS35L43(WFR)");
         out_str(" pres="); out_i64(p->present);
         out_str(" id="); out_hex(p->devid, 8);
+        out_str(" rev="); out_hex(p->revid, 4);
+        out_str(" bootCtrl="); out_hex(p->boot_amp_ctrl, 6);
         out_str(" mute="); out_i64(p->muted);
         out_str(" en="); out_i64(p->amp_enabled);
         out_str(" gain="); out_i64(p->analog_gain);
         out_str(" vol="); out_i64(p->dig_vol_eighth_db);
-        out_str(" ipk="); out_i64(p->bst_ipk_ma); out_str("mA");
-        out_str(" flt="); out_hex(p->fault_flags, 4);
         out_str("\r\n");
     }
     out_str("  CS47L92 Codec (I2C2@0x1A): present="); out_i64(s->codec_present);
     out_str(" devid="); out_hex(s->codec_devid, 4);
     out_str(" rev="); out_hex(s->codec_revid, 4);
-    out_str(" micbias1="); out_i64(s->micbias1_mv); out_str("mV");
-    out_str(" micbias2="); out_i64(s->micbias2_mv); out_str("mV\r\n");
-
-    out_str("  HL5281/FSA4480 (I2C13@0x42): present="); out_i64(s->usbc_sw_present);
-    out_str(" id="); out_hex(s->usbc_dev_id, 2);
-    out_str(" en="); out_hex(s->usbc_sw_enable, 2);
-    out_str(" sel="); out_hex(s->usbc_sw_select, 2);
-    out_str(" st1="); out_hex(s->usbc_sw_status1, 2);
-    out_str(" mode="); out_i64(s->usbc_mode);
     out_str("\r\n");
-
-    out_str("  SoC Audio Probe: AUDIF="); out_hex(s->audif_probe_word, 8);
-    out_str(" ADSP_SHM="); out_hex(s->adsp_shmem_magic, 8);
-    out_str(" DMAC="); out_hex(s->dmac_id_word, 8);
-    out_str(" IPC="); out_hex(s->ipc_status_word, 8);
+    out_str("  ADSP/IPC: img="); out_hex(s->adsp_shmem_magic, 8);
+    out_str(" booted="); out_i64(s->adsp_booted);
+    out_str(" pwr_st="); out_hex(s->adsp_power_state, 2);
+    out_str(" vote_rc="); out_hex(s->adsp_vote_rc, 4);
+    out_str(" ipc_cfg="); out_hex(s->ipc_status_word, 8);
+    out_str(" tx="); out_i64(s->adsp_ipc_tx_cnt);
+    out_str(" rx="); out_i64(s->adsp_ipc_rx_cnt);
+    out_str(" last="); out_hex(s->adsp_last_rsp_cmd, 4);
+    out_str("/"); out_hex(s->adsp_last_rsp_res, 2);
+    out_str(" r/w="); out_i64(s->adsp_smem_r_off); out_str("/"); out_i64(s->adsp_smem_w_off);
     out_str("\r\n");
-
     out_str("  PCM Rings: render="); out_i64(s->render_avail_bytes); out_str("/"); out_i64(s->render_ring_bytes);
     out_str("B frames="); out_i64(s->render_written_frames);
     out_str(" xruns="); out_i64(s->render_xruns);
-    out_str(" capture="); out_i64(s->capture_avail_bytes); out_str("/"); out_i64(s->capture_ring_bytes);
-    out_str("B\r\n");
+    out_str("\r\n");
 }
 
 void o1audioctl_entry(void) {
@@ -178,9 +161,10 @@ void o1audioctl_entry(void) {
     WCHAR *cmd = GetCommandLineW();
 
     if (wcmd_has(cmd, "--help") || wcmd_has(cmd, "-h")) {
-        out_str("Usage: o1audioctl.exe [--status | --probe | --selftest-tone | --mute | --emergency-mute |\r\n"
-                "                       --route-speaker | --route-headset-cc1 | --route-headset-cc2 |\r\n"
-                "                       --route-usb | --mic-main | --mic-array | --mic-off | --wavert]\r\n");
+        out_str("Usage: o1audioctl.exe [--status | --probe | --adsp-boot | --selftest-tone |\r\n"
+                "                       --mute | --emergency-mute | --route-speaker |\r\n"
+                "                       --route-headset-cc1 | --route-headset-cc2 | --route-usb |\r\n"
+                "                       --mic-main | --mic-array | --mic-off | --wavert]\r\n");
         ExitProcess(0);
     }
 
@@ -197,37 +181,15 @@ void o1audioctl_entry(void) {
     DWORD ret = 0;
     if (wcmd_has(cmd, "--emergency-mute")) {
         (void)DeviceIoControl(h, IOCTL_O1AUDIO_EMERGENCY_MUTE, NULL, 0, NULL, 0, &ret, NULL);
-        out_str("[OK] Emergency mute applied (all SmartPAs muted & powered down, rings zeroed).\r\n");
+        out_str("[OK] Emergency mute applied.\r\n");
     } else if (wcmd_has(cmd, "--mute")) {
         O1AUDIO_VOLUME_REQ vr = { -1024, 0xFFFFFFFFu, 1u };
         (void)DeviceIoControl(h, IOCTL_O1AUDIO_SET_VOLUME, &vr, sizeof(vr), NULL, 0, &ret, NULL);
         out_str("[OK] SmartPAs muted.\r\n");
     }
 
-    if (wcmd_has(cmd, "--route-speaker") || wcmd_has(cmd, "--route-headset-cc1") ||
-        wcmd_has(cmd, "--route-headset-cc2") || wcmd_has(cmd, "--route-usb") ||
-        wcmd_has(cmd, "--mic-main") || wcmd_has(cmd, "--mic-array") || wcmd_has(cmd, "--mic-off")) {
-        O1AUDIO_ROUTE_REQ rr;
-        u_zero(&rr, sizeof(rr));
-        rr.output_route = O1AUDIO_ROUTE_MUTED;
-        rr.mic_profile  = O1AUDIO_MIC_OFF;
-        if (wcmd_has(cmd, "--route-speaker")) rr.output_route = O1AUDIO_ROUTE_SPEAKER;
-        else if (wcmd_has(cmd, "--route-headset-cc1")) rr.output_route = O1AUDIO_ROUTE_HEADSET_CC1;
-        else if (wcmd_has(cmd, "--route-headset-cc2")) rr.output_route = O1AUDIO_ROUTE_HEADSET_CC2;
-        else if (wcmd_has(cmd, "--route-usb")) rr.output_route = O1AUDIO_ROUTE_USB_DEFAULT;
-
-        if (wcmd_has(cmd, "--mic-main")) rr.mic_profile = O1AUDIO_MIC_MAIN_IN1L;
-        else if (wcmd_has(cmd, "--mic-array")) rr.mic_profile = O1AUDIO_MIC_ARRAY_QUAD;
-
-        if (!DeviceIoControl(h, IOCTL_O1AUDIO_SET_ROUTE, &rr, sizeof(rr), NULL, 0, &ret, NULL)) {
-            out_str("[ERR] IOCTL_O1AUDIO_SET_ROUTE failed err="); out_i64(GetLastError()); out_str("\r\n");
-        } else {
-            out_str("[OK] Route updated.\r\n");
-        }
-    }
-
     if (wcmd_has(cmd, "--selftest-tone")) {
-        O1AUDIO_TONE_REQ tr = { 440u, 500u, O1AUDIO_SAFE_PCM_PEAK_SELFTEST, O1AUDIO_ROUTE_SPEAKER };
+        O1AUDIO_TONE_REQ tr = { 440u, 800u, O1AUDIO_SAFE_PCM_PEAK_SELFTEST, O1AUDIO_ROUTE_SPEAKER };
         O1AUDIO_TONE_REPLY rep;
         u_zero(&rep, sizeof(rep));
         if (!DeviceIoControl(h, IOCTL_O1AUDIO_SELFTEST_TONE, &tr, sizeof(tr), &rep, sizeof(rep), &ret, NULL)) {
@@ -238,6 +200,8 @@ void o1audioctl_entry(void) {
             out_str(" dc_mean="); out_i64(rep.dc_mean_sample);
             out_str(" auto_muted="); out_i64(rep.auto_muted_after);
             out_str(" hw_rc="); out_i64(rep.hw_rc);
+            out_str(" startup_rsp="); out_hex(rep.adsp_startup_rsp, 2);
+            out_str(" r_off_delta="); out_i64(rep.adsp_r_off_delta);
             out_str("\r\n");
         }
     }
@@ -248,15 +212,14 @@ void o1audioctl_entry(void) {
         if (DeviceIoControl(h, IOCTL_O1AUDIO_GET_WAVERT_INFO, NULL, 0, &wi, sizeof(wi), &ret, NULL)) {
             out_str("[WAVERT] portcls_bound="); out_i64(wi.portcls_bound);
             out_str(" render_pa="); out_hex(wi.render_dma_pa, 12);
-            out_str(" ("); out_i64(wi.render_dma_bytes); out_str("B)");
-            out_str(" capture_pa="); out_hex(wi.capture_dma_pa, 12);
-            out_str(" ("); out_i64(wi.capture_dma_bytes); out_str("B)\r\n");
+            out_str(" ("); out_i64(wi.render_dma_bytes); out_str("B)\r\n");
         }
     }
 
     O1AUDIO_STATUS_INFO st;
     u_zero(&st, sizeof(st));
-    DWORD qcode = wcmd_has(cmd, "--probe") ? IOCTL_O1AUDIO_PROBE_HW : IOCTL_O1AUDIO_GET_STATUS;
+    DWORD qcode = wcmd_has(cmd, "--adsp-boot") ? IOCTL_O1AUDIO_ADSP_BOOT :
+                  wcmd_has(cmd, "--probe")     ? IOCTL_O1AUDIO_PROBE_HW : IOCTL_O1AUDIO_GET_STATUS;
     if (!DeviceIoControl(h, qcode, NULL, 0, &st, sizeof(st), &ret, NULL)) {
         out_str("[ERR] Status query failed err="); out_i64(GetLastError()); out_str("\r\n");
         CloseHandle(h);

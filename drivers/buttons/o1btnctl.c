@@ -111,8 +111,8 @@ static int wcmd_has(const WCHAR *w, const char *needle) {
 }
 
 static const char *pwr_mode_str(uint32_t m) {
-    if (m == O1BTN_PWR_MODE_SAFE_SLEEP) return "SAFE_SLEEP (short->Sleep 0x82, long->no-shutdown)";
-    if (m == O1BTN_PWR_MODE_ALLOW_POWER_DOWN) return "ALLOW_POWER_DOWN (short->Sleep, long->0x81)";
+    if (m == O1BTN_PWR_MODE_NATIVE_POWER_BTN) return "NATIVE_POWER_BTN (direct HID Power Button 0x81 press/release)";
+    if (m == O1BTN_PWR_MODE_SAFE_SLEEP) return "SAFE_SLEEP (legacy short->Sleep 0x82 pulse)";
     if (m == O1BTN_PWR_MODE_DISABLED) return "DISABLED (telemetry only)";
     return "UNKNOWN";
 }
@@ -178,13 +178,13 @@ void o1btnctl_entry(void) {
     }
 
     DWORD ret = 0;
-    if (wcmd_has(cmd, "--pwr-safe-sleep") || wcmd_has(cmd, "--pwr-power-down") || wcmd_has(cmd, "--pwr-disabled")) {
+    if (wcmd_has(cmd, "--pwr-native") || wcmd_has(cmd, "--pwr-power-down") || wcmd_has(cmd, "--pwr-safe-sleep") || wcmd_has(cmd, "--pwr-disabled")) {
         O1BTN_CONFIG_REQ cfg;
         u_zero(&cfg, sizeof(cfg));
         cfg.flags = O1BTN_CFG_FLAG_PWR_MODE;
-        if (wcmd_has(cmd, "--pwr-power-down")) cfg.pwr_mode = O1BTN_PWR_MODE_ALLOW_POWER_DOWN;
+        if (wcmd_has(cmd, "--pwr-safe-sleep")) cfg.pwr_mode = O1BTN_PWR_MODE_SAFE_SLEEP;
         else if (wcmd_has(cmd, "--pwr-disabled")) cfg.pwr_mode = O1BTN_PWR_MODE_DISABLED;
-        else cfg.pwr_mode = O1BTN_PWR_MODE_SAFE_SLEEP;
+        else cfg.pwr_mode = O1BTN_PWR_MODE_NATIVE_POWER_BTN;
 
         if (!DeviceIoControl(h, IOCTL_O1BTN_SET_CONFIG, &cfg, sizeof(cfg), NULL, 0, &ret, NULL)) {
             out_str("[ERR] IOCTL_O1BTN_SET_CONFIG failed err="); out_u64(GetLastError()); out_str("\r\n");

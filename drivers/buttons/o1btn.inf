@@ -7,7 +7,7 @@ Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
 CatalogFile = o1btn.cat
-DriverVer   = 12/20/2026,1.0.0.1
+DriverVer   = 12/26/2026,1.0.0.4
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -50,7 +50,7 @@ LoadOrderGroup = Extended Base
 AddReg         = O1Btn.Service.AddReg
 
 [O1Btn.Service.AddReg]
-; PowerKeyMode: 0=SAFE_SLEEP (default, zero accidental shutdown), 1=ALLOW_POWER_DOWN, 2=DISABLED
+; PowerKeyMode: 0=NATIVE_POWER_BTN (default, direct HID 0x81 press/release), 1=SAFE_SLEEP, 2=DISABLED
 HKR,"Parameters","PowerKeyMode",0x00010001,0
 HKR,"Parameters","PollIntervalMs",0x00010001,20
 HKR,"Parameters","LongPressMs",0x00010001,1200

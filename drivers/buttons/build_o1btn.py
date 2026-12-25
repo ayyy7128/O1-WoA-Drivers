@@ -16,15 +16,18 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-ROOT = SCRIPT_DIR.parent
-STAGING = ROOT.parent
-TOOLS_DIR = STAGING / "p3_tools"
+ROOT = SCRIPT_DIR if (SCRIPT_DIR / "o1btn.c").exists() else SCRIPT_DIR.parent
+REPO_ROOT = ROOT.parents[1] if (ROOT.parents[1] / "tools").exists() else ROOT.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+if not (TOOLS_DIR / "o1_cat_signer.py").exists():
+    TOOLS_DIR = ROOT.parent / "p3_tools"
 sys.path.insert(0, str(TOOLS_DIR))
 import o1_cat_signer as signer
 
-SRC_DIR = ROOT / "src"
+SRC_DIR = ROOT if (ROOT / "o1btn.c").exists() else (ROOT / "src")
 SRC_C = SRC_DIR / "o1btn.c"
 SRC_CTL_C = SRC_DIR / "o1btnctl.c"
+SRC_SLIDE_C = SRC_DIR / "o1btnslide.c"
 SRC_INF = SRC_DIR / "o1btn.inf"
 BUILD_DIR = ROOT / "build"
 OUT_DIR = ROOT / "out"
@@ -37,7 +40,8 @@ LLD_LINK = LLVM_BIN / "lld-link.exe"
 LLVM_READOBJ = LLVM_BIN / "llvm-readobj.exe"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump.exe"
 
-REF_NTOS_EXE = Path(r"F:\WOA\jinghu_woa\v2_reboot\out\build\stock_p1\ntoskrnl.exe")
+import os
+REF_NTOS_EXE = Path(os.environ.get("O1_NTOSKRNL", r"C:\Windows\System32\ntoskrnl.exe"))
 CACHED_NTOS_EXPORTS = TOOLS_DIR / "ntoskrnl_26200_exports.txt"
 
 NTOS_DEF = """LIBRARY ntoskrnl.exe
@@ -83,6 +87,8 @@ KERNEL32_DEF = """LIBRARY kernel32.dll
 EXPORTS
 CloseHandle
 CreateFileW
+CreateMutexW
+CreateProcessW
 DeviceIoControl
 ExitProcess
 GetCommandLineW
@@ -157,8 +163,8 @@ static void test_hid_descriptor(void) {
     const uint8_t *d = g_o1btn_report_desc;
     size_t n = sizeof(g_o1btn_report_desc);
     uint32_t rsize = 0, rcnt = 0, rid = 0;
-    uint32_t in_bits_id1 = 0, in_bits_id2 = 0, feat_bits_id3 = 0;
-    uint32_t saw_e9 = 0, saw_ea = 0, saw_e2 = 0, saw_81 = 0, saw_82 = 0;
+    uint32_t in_bits_id1 = 0, in_bits_id2 = 0, feat_bits_id3 = 0, in_bits_id4 = 0;
+    uint32_t saw_e9 = 0, saw_ea = 0, saw_e2 = 0, saw_81 = 0, saw_82 = 0, saw_83 = 0, saw_kbd = 0;
     int depth = 0;
     size_t i = 0;
     while (i < n) {
@@ -177,6 +183,7 @@ static void test_hid_descriptor(void) {
             else if (tag == 0x8) {
                 if (rid == 1u) in_bits_id1 += rsize * rcnt;
                 else if (rid == 2u) in_bits_id2 += rsize * rcnt;
+                else if (rid == 4u) in_bits_id4 += rsize * rcnt;
             } else if (tag == 0xB) {
                 if (rid == 3u) feat_bits_id3 += rsize * rcnt;
             }
@@ -190,15 +197,19 @@ static void test_hid_descriptor(void) {
             if (val == 0xE2u) saw_e2 = 1u;
             if (val == 0x81u) saw_81 = 1u;
             if (val == 0x82u) saw_82 = 1u;
+            if (val == 0x83u) saw_83 = 1u;
+            if (val == 0x06u) saw_kbd = 1u;
         }
     }
     CHECK(depth == 0, "HID descriptor collection depth == 0");
     CHECK(in_bits_id1 == 8u, "Consumer Report ID 1 == 8 bits (2B total)");
     CHECK(in_bits_id2 == 8u, "System Control Report ID 2 == 8 bits (2B total)");
     CHECK(feat_bits_id3 == 56u, "Feature Report ID 3 == 56 bits (8B total)");
-    CHECK(saw_e9 && saw_ea && saw_e2 && saw_81 && saw_82, "All required HID usages 0xE9/0xEA/0xE2/0x81/0x82 present");
-    printf("[PASS] HID Report Descriptor (%u bytes): ID1=%ub ID2=%ub ID3=%ub Usages=E9/EA/E2/81/82\n",
-           (unsigned)n, in_bits_id1, in_bits_id2, feat_bits_id3);
+    CHECK(in_bits_id4 == 64u, "Keyboard Report ID 4 == 64 bits (9B total)");
+    CHECK(saw_e9 && saw_ea && saw_e2 && saw_81 && saw_82 && saw_83 && saw_kbd,
+          "All required HID usages 0xE9/0xEA/0xE2/0x81/0x82/0x83/Keyboard present");
+    printf("[PASS] HID Report Descriptor (%u bytes): ID1=%ub ID2=%ub ID3=%ub ID4=%ub Usages=E9/EA/E2/81/82/83+Kbd\n",
+           (unsigned)n, in_bits_id1, in_bits_id2, feat_bits_id3, in_bits_id4);
 }
 
 static void test_spmi_security_and_read(void) {
@@ -271,52 +282,57 @@ static void test_debounce_hid_and_power_safety(void) {
     (void)o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg);
     (void)o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg);
 
-    /* 7. Power Key in default SAFE_SLEEP mode (bit5=0 -> 0x19):
-     *    Short press (200ms) -> System Sleep [02,02] + [02,00], NEVER 0x81 shutdown! */
-    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-    for (int t = 0; t < 8; ++t) CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "Pwr hold <1.2s quiet");
-    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 0u, "Pwr rel sample 1");
-    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 2u, "Pwr short press emits Sleep pulse");
-    CHECK(reps[0].bytes[0] == 0x02u && reps[0].bytes[1] == 0x02u, "System Sleep [02,02]");
-    CHECK(reps[1].bytes[0] == 0x02u && reps[1].bytes[1] == 0x00u, "System release [02,00]");
+    /* 7. Power Key in default SMART_LOCK_SHUTDOWN (0) mode (bit5=0 -> 0x19):
+     *    Short press (< 1200ms) -> NO 0x81 shutdown; release emits Win+L (ID 4, mod=0x08, key=0x0F),
+     *    auto-released cleanly 2 ticks (40ms) later! */
+    CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "Short pwr sample 1 pending");
+    CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "Short pwr press does NOT emit 0x81!");
+    for (int t = 0; t < 8; ++t) CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "Short pwr hold quiet");
+    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 0u, "Short pwr rel sample 1 pending");
+    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 1u, "Short pwr rel emits Win+L press");
+    CHECK(reps[0].len == 9u && reps[0].bytes[0] == 0x04u && reps[0].bytes[1] == 0x08u && reps[0].bytes[3] == 0x0Fu,
+          "Short press emitted Keyboard Win+L [04,08,00,0F,...]");
+    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 0u, "Win+L held tick 1 (20ms)");
+    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 1u, "Win+L auto-released tick 2 (40ms)");
+    CHECK(reps[0].len == 9u && reps[0].bytes[0] == 0x04u && reps[0].bytes[1] == 0x00u && reps[0].bytes[3] == 0x00u,
+          "Keyboard Win+L cleanly released [04,00,00,00,...]");
+    CHECK(lg.pwr_short_cnt == 1u && lg.pwr_long_cnt == 0u, "pwr_short_cnt==1, pwr_long_cnt==0");
 
-    /* 8. Power Key long press (1500ms) in SAFE_SLEEP -> NO accidental shutdown! */
-    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-    for (int t = 0; t < 75; ++t) {
-        CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "SAFE_SLEEP long press emits ZERO shutdown");
-    }
-    CHECK(lg.pwr_long_cnt == 1u, "pwr_long_cnt recorded");
-    (void)o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg);
-    (void)o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg);
-
-    /* 9. Explicit ALLOW_POWER_DOWN mode: 1200ms emits 0x81 once, >=4000ms stuck guard suppresses repeat */
-    lg.pwr_mode = O1BTN_PWR_MODE_ALLOW_POWER_DOWN;
-    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-    uint32_t pd_emitted = 0u;
-    for (int t = 0; t < 220; ++t) {
+    /* 8. Long press (>= 1200ms) in SMART_LOCK_SLIDE -> increments slide_event_seq ONCE
+     *    and NEVER emits direct 0x81 shutdown (wakes SlideToShutDown.exe helper cleanly)! */
+    CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "Long pwr sample 1");
+    CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "Long pwr sample 2 quiet until 1200ms");
+    uint32_t unexpected_hid = 0u;
+    for (int t = 0; t < 420; ++t) {
         uint32_t n = o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
-        if (n > 0u) {
-            CHECK(n == 2u && reps[0].bytes[0] == 0x02u && reps[0].bytes[1] == 0x01u, "Power Down [02,01]");
-            pd_emitted++;
-        }
+        if (n > 0u) unexpected_hid++;
     }
-    CHECK(pd_emitted == 1u && lg.pwr_stuck_suppressed_cnt == 1u, "Exactly 1 PowerDown + stuck guard fired");
+    CHECK(unexpected_hid == 0u && lg.slide_event_seq == 1u && lg.pwr_long_cnt == 1u && lg.pwr_stuck_suppressed_cnt == 1u,
+          "Long press signaled SlideToShutDown seq==1 with ZERO direct 0x81 shutdown reports!");
+    (void)o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg);
+    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 0u, "Post-long physical release does not fire short Win+L");
+
+    /* 9. Optional SAFE_SLEEP (1) mode: short press -> Sleep [02,02]+[02,00], long press -> 0 shutdown */
+    lg.pwr_mode = O1BTN_PWR_MODE_SAFE_SLEEP;
+    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
+    (void)o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg);
+    for (int t = 0; t < 8; ++t) CHECK(o1btn_logic_step(&lg, 0x19u, 20u, reps, &raw, &chg) == 0u, "SAFE_SLEEP hold quiet");
+    (void)o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg);
+    CHECK(o1btn_logic_step(&lg, 0x39u, 20u, reps, &raw, &chg) == 2u, "SAFE_SLEEP short release emits Sleep pulse");
+    CHECK(reps[0].bytes[0] == 0x02u && reps[0].bytes[1] == 0x02u && reps[1].bytes[1] == 0x00u, "System Sleep [02,02]+[02,00]");
 
     /* 10. Synthetic injection power-down safety gate */
     O1BTN_INJECT_REQ ireq = { O1BTN_INJECT_SYS_POWER_DOWN, 50u, 0u };
     O1BTN_HID_REPORT pr, rr;
     CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_SAFE_SLEEP, &ireq, &pr, &rr) == -2, "Inject PowerDown blocked in SAFE_SLEEP");
-    CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_ALLOW_POWER_DOWN, &ireq, &pr, &rr) == -2, "Inject PowerDown blocked without magic");
+    CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_NATIVE_POWER_BTN, &ireq, &pr, &rr) == -2, "Inject PowerDown blocked without magic");
     ireq.safety_magic = O1BTN_POWER_DOWN_MAGIC;
-    CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_ALLOW_POWER_DOWN, &ireq, &pr, &rr) == 0, "Inject PowerDown allowed with mode+magic");
+    CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_NATIVE_POWER_BTN, &ireq, &pr, &rr) == 0, "Inject PowerDown allowed with mode+magic");
     ireq.key_id = O1BTN_INJECT_VOL_UP;
-    CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_SAFE_SLEEP, &ireq, &pr, &rr) == 0 && pr.bytes[0] == 1u && pr.bytes[1] == 1u,
+    CHECK(o1btn_build_inject_reports(O1BTN_PWR_MODE_NATIVE_POWER_BTN, &ireq, &pr, &rr) == 0 && pr.bytes[0] == 1u && pr.bytes[1] == 1u,
           "Inject VolUp produces [01,01]");
 
-    printf("[PASS] Debouncer, boot-held suppression, Vol+/Vol-/Mute chord & anti-shutdown policy verified\n");
+    printf("[PASS] Debouncer, boot-held suppression, Vol+/Vol-/Mute chord & native Power Button (0x81) verified\n");
 }
 
 void mainCRTStartup(void) {
@@ -512,6 +528,28 @@ def build_ctl() -> None:
     if set(imps.keys()) != {"kernel32.dll"}:
         raise RuntimeError(f"Unexpected o1btnctl.exe imports: {imps}")
     print(f"[OK] o1btnctl.exe ({out_exe.stat().st_size} B) imports={sorted(imps['kernel32.dll'])} sha256={hashlib.sha256(out_exe.read_bytes()).hexdigest()}")
+
+    # Also build zero-CPU invisible SlideToShutDown helper (GUI subsystem, zero console window)
+    slide_obj = BUILD_DIR / "o1btnslide.obj"
+    slide_exe = OUT_DIR / "o1btnslide.exe"
+    run([
+        str(CLANG), "--target=aarch64-pc-windows-msvc", "-O2", "-ffreestanding",
+        "-fno-stack-protector", "-fno-stack-check", "-fno-builtin",
+        "-Wall", "-Wextra", "-Werror", f"-I{SRC_DIR}",
+        "-c", str(SRC_SLIDE_C), "-o", str(slide_obj),
+    ])
+    run([
+        str(LLD_LINK), "/nodefaultlib", "/subsystem:windows",
+        "/entry:o1btnslide_entry", "/machine:arm64",
+        str(slide_obj), str(k32_lib), f"/out:{slide_exe}",
+    ])
+    shdr = run([str(LLVM_READOBJ), "--file-headers", str(slide_exe)]).stdout
+    if "IMAGE_FILE_MACHINE_ARM64" not in shdr or "IMAGE_SUBSYSTEM_WINDOWS_GUI" not in shdr:
+        raise RuntimeError("o1btnslide.exe is not ARM64 WINDOWS_GUI PE")
+    simps = read_imports(slide_exe)
+    if set(simps.keys()) != {"kernel32.dll"}:
+        raise RuntimeError(f"Unexpected o1btnslide.exe imports: {simps}")
+    print(f"[OK] o1btnslide.exe ({slide_exe.stat().st_size} B) GUI imports={sorted(simps['kernel32.dll'])} sha256={hashlib.sha256(slide_exe.read_bytes()).hexdigest()}")
 
 
 def main() -> None:

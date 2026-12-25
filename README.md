@@ -1,6 +1,6 @@
 # O1-WoA-Drivers (Windows on ARM64 Drivers & Guides for Xiaomi XRING O1)
 
-本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun` / 小米 Pad 7S Pro `violin`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如音频发声、手写笔、霍尔传感器等）暂不合入主分支，待单模块实机验收后再逐步合入。
+本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun` / 小米 Pad 7S Pro `violin`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如手写笔、霍尔传感器等）暂不合入主分支，待单模块实机验收后再逐步合入。
 
 > **合规说明**：本仓库不包含任何微软闭源二进制（如原版 `storufs.sys`、`ntoskrnl.exe`、`ndis.sys`）、不包含任何 OEM 闭源固件（如 `WIFI_*MT6639*.bin`、`o1touch_fw.bin`）与厂商内核模块源码，也不包含测试签名私钥。所有依赖固件均需用户从本机 Android `/vendor/firmware/`、`/odm/firmware/` 或 Windows 11 ARM64 镜像自行提取。
 
@@ -17,9 +17,9 @@
 | **GPU (Immortalis-G925 MC16)** | `drivers/gpu_g925/` (`o1gpu_wddm v3.1.2.0` + `panvk_win32/` + `build_mesa_panvk_zink_multiarch.py`) | `XRNG0925` | ✅ WDDM 2.5 + Vulkan 1.4 + OpenGL 实机通过 | ✅ 已实机验证通过 | ✅ WDDM 2.5 + Vulkan 实机通过 | WDDM 2.5 Render-Only KMD（GpuMmu `0x8078` + 3D/Copy/Compute 三节点 + 任务管理器实时负载 + TDR `0x119` 免疫）；桥接上游 **Mesa 26.3.2 PanVK v13（Vulkan 1.4.363）+ Zink OpenGL**（ARM64/x64/x86 全架构）；`jinghu` 3D Raymarched 甜甜圈实测 **104.2 FPS**，`violin` 实机 WDDM 2.5 + 任务管理器 GPU 引擎 + `o1gpu_vktest` 4096 线程计算零错误通过 |
 | **电池与快充管理** | `drivers/battery/` (`o1batt v1.0.0.6` + `o1battctl`) | `XRNG2756` | ✅ 实机通过 | ✅ 已实机验证通过 | ✅ 实机通过 (`O1BATT_TARGET_VIOLIN`) | `bq27z561` + `SC6601A` 电量百分比、充放电热插拔切换灵敏无蓝屏，与 `o1dp` 共用 `\BaseNamedObjects\O1I2c6Sync` 互斥锁；已支持 `jinghu`、`dijun` 及 `violin`（`O81A_10610mah_120w`） |
 | **USB-C DP Alt-Mode** | `drivers/dp_altmode/` (`o1dp v1.0.0.2` + `o1dpctl`) | — | ✅ I2C6 共存实机无冲突 | ⏳ 待单测 | ⏳ 待单测 | SC6601A PD / HL5281 / PS5169 / ComboPHY TCA 完整链路，接入 `\BaseNamedObjects\O1I2c6Sync` 与 `o1batt` 零竞态 |
-| **实体按键 (音量/电源)** | `drivers/buttons/` (`o1btn v1.0.0.1`, `jinghu`)<br>`drivers/buttons_violin/` (`o1btn v1.0.0.1`, `violin`) | `XRNG0B01` | ⚠️ 音量键可用（电源键待适配） | ⚠️ 音量键可用（电源键待适配） | ✅ 已实机验证 | 基于 XRING SPMI PMIC + GPIO 的 HID Minidriver（带 `\BaseNamedObjects\O1SpmiFfaSync` 锁）；`jinghu`/`dijun` 音量 +/- 键已实机通过，**电源键暂不可用（待适配）**；`violin` 音量/电源键均已实机验证 |
+| **实体按键 (音量/电源)** | `drivers/buttons/` (`o1btn v1.0.0.4` + `o1btnslide`, `jinghu`/`dijun`)<br>`drivers/buttons_violin/` (`o1btn v1.0.0.1`, `violin`) | `XRNG0B01` | ✅ 音量 + 锁屏 + 滑动关机全通过 | ✅ 同架构支持 | ✅ 已实机验证 | 基于 XRING SPMI PMIC 的三集合 HID Minidriver（Consumer + System Control + Keyboard，带 `\BaseNamedObjects\O1SpmiFfaSync` 锁）：`jinghu` 实机通过**短按锁屏/唤醒 (`Win+L`)**、**长按 ≥1.2s 调起原生 `SlideToShutDown.exe`**（配套 2.5 KB 零 CPU 无窗口助手 `o1btnslide.exe`）及音量 +/- / 静音组合键；`violin` 音量/电源键均已实机验证 |
 | **磁吸 POGO 键盘与触控板** | `drivers/pogo_keyboard_violin/` (`o1pogo v1.0.0.8`) | `XRNG8030` | — | — | ✅ 已实机验证 | 小米 Pad 7S Pro 官方磁吸键盘 UART HID 驱动，键盘打字、Fn 媒体键、背光与触控板均已实机验证可用 |
-| **音频链路 (Stage-1 安全探测)** | `drivers/audio/` (`o1audio v1.0.0.2` + `o1audioctl`) | `XRNG0A01` | ⚠️ Stage-1 安全框架已通（待发声） | ⏳ 待单测 | ⏳ 待单测 | 6 道 SmartPA 防烧铁律（8 颗功放上电即硬件静音断电、高音 `CS35L45` 锁死静音、DC 拦截/限幅），已加固跳过未上电 ASP/I2C13 零蓝屏；**下一阶段推进复位/供电上电与原生 WaveRT (`portcls.sys`) 发声** |
+| **音频链路 (原生 PortCls WaveRT v2 + Halo DSP)** | `drivers/audio/` (`o1audio v1.0.3.3` + `o1audioctl`) | `XRNG0A01` | ✅ 8 扬声器原生外放已实机验证（细节打磨中） | ⏳ 待单测 | ⏳ 待单测 | 纯 C 零 WDF 实现 Windows 原生 `portcls.sys` WaveRT v2 音频栈（1 ms 高精度定时器 + `SetWritePacket` 零竞态交接）+ ADSP 邮箱直通 + 8 颗 Cirrus Halo DSP（4× CS35L43 高音 + 4× CS35L45 低音炮 & `PAD_GPIO_066` 升压）Fail-Closed 防烧保护；`v1.0.3.2` 已实机跑通 8/8 Halo DSP 播放，`v1.0.3.3` 新增 3 s 热待机保活与原厂 BPE/DSP1RX2 对齐（**需用户自行从本机 `/odm/firmware/` 提取 `.wmfw`/`.bin` 与 `crus_calr.bin`**） |
 | **NPU (XRING HPC/VDSP)** | `drivers/npu_hpc/` (`o1npu v1.0.1.1` + `o1npuctl`) | `XRNG0400` | ⚠️ 安全遥测已通（无算力栈） | ⚠️ 安全遥测已通（无算力栈） | ⏳ 待单测 | 设备管理器归类“神经处理器 (`ComputeAccelerator`)”，Stage 1..3 只读遥测 0-SEA 稳定启动；**已知限制：暂未实现 MCDM/推理执行栈** |
 | **PMIC RTC & 温控遥测** | `drivers/rtc_thermal/` (`o1rtctherm` + `o1rtcthermctl`) | `XRNG0C01` | ⏳ 待单测 | ✅ 已实机验证 | ⏳ 待单测 | `dijun` 实机稳定采集温度与 CPU 频率（`36~42°C`）无崩溃，已加固 SPMI 互斥锁 |
 | **自动安装服务与签名工具** | `tools/` (`o1drvsvc.c`, `o1_cat_signer.py`) | — | ✅ 已实机验证 | ✅ 已实机验证 | ✅ 已实机验证 | 纯 Python 生成并签名 `.cat` 目录文件；SYSTEM 服务自动导入证书并 `pnputil` 安装驱动 |
@@ -27,12 +27,11 @@
 ## 暂未合入（开发中 / 半成品）模块清单
 
 以下模块虽有离线原型代码，但尚未在实机完成完整功能闭环，暂不随本仓库主分支发布：
-- 音频 Stage-2 原生 WaveRT (`portcls.sys`) 发声与 ASP/ADSP 上电链路
 - CPU 调频（`o1cpufreq`）、霍尔传感器（`o1hall`）、自动旋转传感器（`o1sensor`）、Pad 触控笔（`o1pen`）、`jinghu` 磁吸键盘（`o1pogo`）
 
 ## 致谢 (Acknowledgements)
 
-- **[@ChaYeWuu](https://github.com/ChaYeWuu)**（PR [#1](https://github.com/ayyy7128/O1-WoA-Drivers/pull/1)）：贡献了小米平板 7S Pro（`violin` / `O81A`）全套实机验证驱动（Novatek NT36536 触控、LCD KMDOD + KTZ8866A 背光、实体按键、官方磁吸 POGO 键盘与触控板），并**首次实现零 WDF 的原生 Windows WDI 1.1.12 MT6639 Wi-Fi 7 驱动框架**，为玄戒 O1 全系机型原生 Wi-Fi 适配奠定了关键基础！
+- **[@ChaYeWuu](https://github.com/ChaYeWuu)**（PR [#1](https://github.com/ayyy7128/O1-WoA-Drivers/pull/1)、[#2](https://github.com/ayyy7128/O1-WoA-Drivers/pull/2)）：贡献了小米平板 7S Pro（`violin` / `O81A`）全套实机验证驱动（Novatek NT36536 触控、LCD KMDOD + KTZ8866A 背光、实体按键、官方磁吸 POGO 键盘与触控板、`O1BATT_TARGET_VIOLIN` 电池配置），并**首次实现零 WDF 的原生 Windows WDI 1.1.12 MT6639 Wi-Fi 7 驱动框架及 `v1.0.2.5` 家用 WPA/WPA2 混合路由器 TKIP/CCMP RSN 修复**，为玄戒 O1 全系机型适配做出了关键贡献！
 
 ## 编译环境要求
 
