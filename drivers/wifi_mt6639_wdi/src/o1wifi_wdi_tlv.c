@@ -1392,9 +1392,9 @@ O1W_NDIS_STATUS o1w_tlv_decode_sae_auth_params(
  * 4. 802.11 Beacon Frame Body Builder (12B Fixed + Standard IEs)
  * ========================================================================= */
 
-O1W_U32 o1w_build_beacon_body(
+O1W_U32 o1w_build_beacon_body_ex(
     O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
-    O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U64 tsf)
+    O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U8 group_cipher, O1W_U64 tsf)
 {
     static const O1W_U8 supp_rates[10] = {
         0x01U, 0x08U, 0x82U, 0x84U, 0x8BU, 0x96U, 0x24U, 0x30U, 0x48U, 0x6CU
@@ -1402,10 +1402,10 @@ O1W_U32 o1w_build_beacon_body(
     static const O1W_U8 supp_rates_5g[10] = {
         0x01U, 0x08U, 0x8CU, 0x12U, 0x98U, 0x24U, 0xB0U, 0x48U, 0x60U, 0x6CU
     };
-    /* Standard RSN IE: WPA2-PSK CCMP (AKM 00-0F-AC:02) */
-    static const O1W_U8 rsn_wpa2[22] = {
+    /* Standard RSN IE: WPA2-PSK CCMP pairwise + AP's actual group cipher (TKIP=0x02 or CCMP=0x04) */
+    O1W_U8 rsn_wpa2[22] = {
         0x30U, 0x14U, 0x01U, 0x00U,
-        0x00U, 0x0FU, 0xACU, 0x04U, /* Group: CCMP */
+        0x00U, 0x0FU, 0xACU, (O1W_U8)((group_cipher == 2U) ? 0x02U : 0x04U),
         0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U, /* Pairwise: CCMP */
         0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x02U, /* AKM: PSK */
         0x00U, 0x00U
@@ -1461,4 +1461,11 @@ O1W_U32 o1w_build_beacon_body(
         pos += 22U;
     }
     return pos;
+}
+
+O1W_U32 o1w_build_beacon_body(
+    O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
+    O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U64 tsf)
+{
+    return o1w_build_beacon_body_ex(out, cap, ssid, ssid_len, channel, wpa2_rsn, wpa3_sae, 4U, tsf);
 }

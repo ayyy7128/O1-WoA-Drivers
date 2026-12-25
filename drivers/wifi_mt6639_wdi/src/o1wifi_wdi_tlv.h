@@ -295,6 +295,10 @@ O1W_NDIS_STATUS o1w_tlv_decode_sae_auth_params(
     const O1W_U8 *tlv_buf, O1W_U32 tlv_len, O1W_PARSED_SAE_PARAMS *out);
 
 /* Helper: synthesize valid 802.11 Beacon body (12B fixed + SSID + Rates + DS + optional RSN IE) */
+O1W_U32 o1w_build_beacon_body_ex(
+    O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
+    O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U8 group_cipher, O1W_U64 tsf);
+
 O1W_U32 o1w_build_beacon_body(
     O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
     O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U64 tsf);
