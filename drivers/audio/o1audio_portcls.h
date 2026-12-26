@@ -527,7 +527,7 @@ typedef struct _O1_IMiniportWaveRTOutputStreamVtbl {
  * have natural, comfortable loudness while 100% is ALWAYS anti-burn safe!
  * ========================================================================= */
 
-#define O1_KS_VOL_MIN_DB_16_16  (-48 * 65536)
+#define O1_KS_VOL_MIN_DB_16_16  (-66 * 65536)
 #define O1_KS_VOL_MAX_DB_16_16  (0)
 #define O1_KS_VOL_STEP_16_16    (32768) /* 0.5 dB step */
 
@@ -535,38 +535,51 @@ static inline int32_t o1aud_ks_vol_to_eighth_db(int32_t ks_vol_16_16)
 {
     if (ks_vol_16_16 <= O1_KS_VOL_MIN_DB_16_16) return -1024; /* Hardware mute */
     if (ks_vol_16_16 > O1_KS_VOL_MAX_DB_16_16)  ks_vol_16_16 = O1_KS_VOL_MAX_DB_16_16;
-    /* Scale 0.75x into [-36..0 dB] then offset by -15.0 dB -> [-51.0..-15.0 dB] */
+    /* Scale 0.75x into [-66..0 dB] then offset by -15.0 dB -> [-64.5..-15.0 dB] */
     int32_t eighth = ((ks_vol_16_16 * 3) / (4 * 8192)) - 120;
     if (eighth > -120) eighth = -120; /* Hard anti-burn ceiling: -15.0 dB */
     if (eighth < -816) return -1024;
     return eighth;
 }
 
-/* Exact Q15 linear gain table: 32768 * 10^(-i/40) for i = 0..90 (0.0 dB .. -45.0 dB in 0.5 dB steps) */
-static const uint16_t g_o1aud_halfdb_q15[91] = {
-    32768u, 30935u, 29205u, 27571u, 26029u, 24573u, 23198u, 21900u, 20675u, 19519u,
-    18427u, 17396u, 16423u, 15504u, 14637u, 13818u, 13045u, 12315u, 11627u, 10976u,
-    10362u,  9783u,  9235u,  8719u,  8231u,  7771u,  7336u,  6925u,  6538u,  6172u,
-     5827u,  5501u,  5193u,  4903u,  4629u,  4370u,  4125u,  3894u,  3677u,  3471u,
-     3277u,  3093u,  2920u,  2757u,  2603u,  2457u,  2320u,  2190u,  2068u,  1952u,
-     1843u,  1740u,  1642u,  1550u,  1464u,  1382u,  1305u,  1232u,  1163u,  1098u,
-     1036u,   978u,   924u,   872u,   823u,   777u,   734u,   693u,   654u,   617u,
-      583u,   550u,   519u,   490u,   463u,   437u,   413u,   389u,   368u,   347u,
-      328u,   309u,   292u,   276u,   260u,   246u,   232u,   219u,   207u,   195u,
-      184u
+/*
+ * Exact Xiaomi Pad 7 Ultra (jinghu) 8-Speaker Q15 Volume Table (133 entries: 0.0 dB .. -66.0 dB, 0.5 dB step).
+ * Maps Windows AudioSes 2^(dB/10) slider taper DIRECTLY onto stock Android
+ * /odm/etc/audio_policy_engine_stream_volumes_mi.xml (music -> DEVICE_CATEGORY_SPEAKER):
+ *   1% -> -76.0 dB, 5% -> -63.8 dB, 10% -> -51.5 dB, 20% -> -40.2 dB, 30% -> -31.25 dB,
+ *   40% -> -25.4 dB, 50% -> -20.75 dB, 60% -> -16.0 dB, 70% -> -11.55 dB,
+ *   80% -> -7.8 dB, 90% -> -4.3 dB, 100% -> -0.3 dB (31656 Q15).
+ */
+static const uint16_t g_o1aud_mi_spk_q15[133] = {
+    31656u, 27015u, 23180u, 19994u, 17642u, 15636u, 13915u, 12369u, 11008u,  9836u,
+     8822u,  7813u,  6927u,  6166u,  5510u,  4927u,  4406u,  3954u,  3562u,  3220u,
+     2923u,  2666u,  2439u,  2238u,  2060u,  1901u,  1759u,  1601u,  1462u,  1339u,
+     1230u,  1133u,  1047u,   970u,   901u,   809u,   728u,   658u,   596u,   542u,
+      495u,   453u,   415u,   382u,   353u,   327u,   299u,   273u,   250u,   230u,
+      212u,   196u,   181u,   168u,   157u,   146u,   137u,   128u,   121u,   114u,
+      107u,   101u,    96u,    91u,    86u,    77u,    70u,    63u,    58u,    52u,
+       48u,    44u,    40u,    37u,    35u,    32u,    30u,    28u,    26u,    24u,
+       23u,    22u,    20u,    19u,    17u,    16u,    15u,    14u,    14u,    13u,
+       12u,    12u,    11u,    10u,    10u,     9u,     9u,     9u,     8u,     8u,
+        8u,     7u,     7u,     7u,     7u,     6u,     6u,     6u,     6u,     6u,
+        6u,     5u,     5u,     5u,     4u,     4u,     3u,     3u,     2u,     2u,
+        2u,     2u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
+        1u,     1u,     0u,
 };
 
-/* Click-free software Q15 gain (0..32768) matching stock Android fixed-PA-gain architecture */
+/* Click-free software Q15 gain (0..31656) matching stock Xiaomi Pad 7 Ultra Android speaker curve */
 static inline int32_t o1aud_ks_vol_to_gain_q15(int32_t ks_vol_16_16, uint32_t muted)
 {
     if (muted || ks_vol_16_16 <= O1_KS_VOL_MIN_DB_16_16) return 0;
-    if (ks_vol_16_16 >= O1_KS_VOL_MAX_DB_16_16) return 32768;
-    int32_t neg = -ks_vol_16_16;
-    int32_t half_db = (neg + 16384) / 32768; /* 0..96 */
-    int32_t eff = (half_db + 1) / 2;         /* 0.50x dB curve: 0..48 (0..-24 dB) -> clear taskbar chimes! */
-    if (eff < 0) eff = 0;
-    if (eff > 90) eff = 90;
-    return (int32_t)g_o1aud_halfdb_q15[eff];
+    if (ks_vol_16_16 >= O1_KS_VOL_MAX_DB_16_16) return (int32_t)g_o1aud_mi_spk_q15[0];
+    int32_t neg  = -ks_vol_16_16;       /* 0 .. 66 * 65536 */
+    int32_t idx  = neg >> 15;           /* 0 .. 131 (0.5 dB steps) */
+    int32_t frac = neg & 32767;         /* fractional sub-step for 0.01 dB smoothness */
+    if (idx < 0) return (int32_t)g_o1aud_mi_spk_q15[0];
+    if (idx >= 132) return 0;
+    int32_t g0 = (int32_t)g_o1aud_mi_spk_q15[idx];
+    int32_t g1 = (int32_t)g_o1aud_mi_spk_q15[idx + 1];
+    return g0 + (((g1 - g0) * frac) >> 15);
 }
 
 #ifdef __cplusplus

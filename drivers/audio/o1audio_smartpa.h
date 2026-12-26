@@ -438,15 +438,17 @@ static inline void o1aud_adsp_build_startup_msg(
     si->port_info.dai_info.codec_type  = 0u;
     si->port_info.dai_info.sample_rate = 48000u;
     si->port_info.dai_info.channels    = dai_channels;
+    /* Keep DAI bit_width strictly aligned with 16-bit PCM stream & xring_audio_asoc.ko audif_fmtbit=16 */
     si->port_info.dai_info.bit_width   = 16u;
 
     uint16_t slot_mask = (dai_channels <= 2u) ? 0x0003u :
                          (dai_channels <= 4u) ? 0x000Fu : 0x00FFu;
     if (port_mask & O1AUD_ADSP_PORT_BIT_IIS7) si->port_info.dl_peri_sel.i2s7_slot = slot_mask;
     if (port_mask & O1AUD_ADSP_PORT_BIT_IIS8) si->port_info.dl_peri_sel.i2s8_slot = slot_mask;
-    /* jinghu TDM7 4ch stereo map: slot0=WDL/TDL(L=0), slot1=WUR/TUR(R=1), slot2=WDR/TDR(R=1), slot3=WUL/TUL(L=0) */
-    si->port_info.dl_peri_sel.ch_map_info0 = 0x00000110u;
-    si->port_info.dl_peri_sel.ch_map_info1 = (port_mask & O1AUD_ADSP_PORT_BIT_IIS8) ? 0x00000110u : 0u;
+    /* True landscape 4-Left / 4-Right stereo across all 8 speakers (1=ChLeft, 2=ChRight):
+     * slot0(WDL/TDL)=1(L), slot1(WUR/TUR)=2(R), slot2(WDR/TDR)=2(R), slot3(WUL/TUL)=1(L) = 0x1221! */
+    si->port_info.dl_peri_sel.ch_map_info0 = (dai_channels > 2u) ? 0x00001221u : 0x00000021u;
+    si->port_info.dl_peri_sel.ch_map_info1 = (port_mask & O1AUD_ADSP_PORT_BIT_IIS8) ? 0x00001221u : 0u;
 }
 
 static inline void o1aud_adsp_build_ctrl_msg(
@@ -757,10 +759,27 @@ static inline void o1aud_ring_init(O1AudPcmRing *r, uint8_t *buf, uint32_t cap)
 
 static inline void o1aud_ring_reset(O1AudPcmRing *r)
 {
-    r->rpos = 0u;
-    r->wpos = 0u;
-    if (r->buf) {
-        for (uint32_t i = 0u; i < r->cap; ++i) r->buf[i] = 0u;
+    if (!r) return;
+    __atomic_store_n(&r->rpos, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->wpos, 0u, __ATOMIC_RELEASE);
+    uint8_t *b = r->buf;
+    uint32_t c = r->cap;
+    if (b && c > 0u) {
+        for (uint32_t i = 0u; i < c; ++i) b[i] = 0u;
+    }
+}
+
+static inline void o1aud_ring_detach(O1AudPcmRing *r)
+{
+    if (!r) return;
+    uint8_t *b = r->buf;
+    uint32_t c = r->cap;
+    r->buf = (uint8_t *)0;
+    r->cap = 0u;
+    __atomic_store_n(&r->rpos, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->wpos, 0u, __ATOMIC_RELEASE);
+    if (b && c > 0u) {
+        for (uint32_t i = 0u; i < c; ++i) b[i] = 0u;
     }
 }
 
@@ -942,14 +961,21 @@ static inline O1AudStatus o1aud_condition_wavert_pcm16_gain(
             int32_t g = c->cur_gain_q15[ch];
             int32_t t = tgt[ch];
             if (g < t) {
-                g += 256; /* 32768 / 256 = 128 frames = 2.67 ms crisp, click-free fade-in */
+                int32_t step = (t - g) >> 6;
+                if (step < 1) step = 1;
+                if (step > 256) step = 256;
+                g += step;
                 if (g > t) g = t;
             } else if (g > t) {
-                g -= 256;
+                int32_t step = (g - t) >> 6;
+                if (step < 1) step = 1;
+                if (step > 256) step = 256;
+                g -= step;
                 if (g < t) g = t;
             }
             c->cur_gain_q15[ch] = g;
-            y = (y * g) >> 15;
+            int32_t prod = y * g;
+            y = (prod >= 0) ? ((prod + 16384) >> 15) : -(((-prod) + 16384) >> 15);
             if (y > 32767) y = 32767;
             else if (y < -32768) y = -32768;
             samples[f * 2u + ch] = (int16_t)y;
@@ -1208,13 +1234,17 @@ static inline void o1aud_cs35l43_config_tdm_48k_4ch(const O1AudOps *ops, const O
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_FS_MON_0, CS35L43_FS_MON_6144K);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_GLOBAL_SAMPLE_RATE, 0x00000003u); /* 48 kHz */
 
-    /* ASP: 32-bit RX/TX slot width, DSP_A format (0), 16-bit WL, SDOUT HiZ=3, ASPRX1 slot */
+    /* ASP: 6.144MHz BCLK (0x28), 32-bit RX/TX slot width, DSP_A format (0), 16-bit WL (matches ADSP 16b), SDOUT HiZ=3 */
+    uint32_t rx1 = (uint32_t)(pa->tdm_slot & 7u);
+    uint32_t rx2 = (rx1 + 4u) & 7u;
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00004804u /* ASP_CONTROL1 */, 0x00000028u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_CONTROL2, (32u << 24) | (32u << 16) | (0u << 8));
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_ASP_CONTROL3, 0x00000003u);
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00004830u /* ASP_DATA_CONTROL1 */, 16u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_DATA_CONTROL5, 16u);
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_FRAME_CONTROL5, (uint32_t)(pa->tdm_slot & 7u));
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_FRAME_CONTROL5, 0x00020000u | (rx2 << 8) | rx1);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_DACPCM1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_ENABLES1, 0x00010000u); /* ASP_RX1_EN */
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_ENABLES1, 0x00030000u); /* ASP_RX1_EN | ASP_RX2_EN */
 }
 
 /* Force one PA safely muted & powered down */
@@ -1233,8 +1263,10 @@ static inline void o1aud_smartpa_mute_one(const O1AudOps *ops, const O1AudState 
                 if (pa->amp_enabled && !pa->muted && ops->delay_us) ops->delay_us(ops->ctx, 6000u);
                 (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00011020u /* DSP_VIRT1_MBOX_1 */, 1u /* PAUSE */);
                 if (ops->delay_us) ops->delay_us(ops->ctx, 3000u);
+                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000F010u /* GPIO3_CTRL1 */, 0x40000001u);
+                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000201Cu /* BLOCK_ENABLES2 */, 0x04000010u /* ASP_EN=0 */);
                 (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_GLOBAL_ENABLES, 0u);
-                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES, 0x00003322u);
+                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES, 0x00003320u);
             } else {
                 /* Unprotected CS35L45 tweeter: strictly zero input, zero gain, GLOBAL_EN=0, BLOCK_EN=0 */
                 (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_DACPCM1_INPUT, 0u);
@@ -1323,9 +1355,11 @@ static inline O1AudStatus o1aud_smartpa_init_one(const O1AudOps *ops, O1AudState
     uint32_t ipk_code = (pa->bst_ipk_ma >= 1600u) ? (((pa->bst_ipk_ma - 1600u) / 50u) + 0x10u) : 0x10u;
     (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_AMP_GAIN,
                         ((uint32_t)pa->analog_gain << 5) | (1u << 10) /* ZC */);
+    (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_VBST_CTL_1,  0x000000AAu);
+    (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_VBST_CTL_2,  0x00000001u);
     (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_BST_IPK_CTL, ipk_code & 0x7Fu);
-    /* Exact jinghu live_fdt.dts VPBR thresholds; keep hardware Noise Gate disabled (0) so Class-D never snaps off/on */
-    (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_VPBR_CONFIG, 0x00005307u);
+    /* Exact jinghu live Android regmap VPBR (0x02005307); keep hardware Noise Gate disabled (0) so Class-D never snaps off/on */
+    (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_VPBR_CONFIG, 0x02005307u);
     (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_NG_CONFIG,   0x00000000u);
     o1aud_cs35l43_config_tdm_48k_4ch(ops, st, pa);
 
@@ -1389,8 +1423,10 @@ static inline void o1aud_smartpa_mute_all_and_powerdown(const O1AudOps *ops, O1A
             if (!pa->present) continue;
             int dsp_on = ((st->pa_dsp_mask & (1u << i)) != 0u) ? 1 : 0;
             if (pa->chip_type == O1AUDIO_PA_CS35L45_TWEETER && dsp_on) {
+                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000F010u /* GPIO3_CTRL1 */, 0x40000001u);
+                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000201Cu /* BLOCK_ENABLES2 */, 0x04000010u /* ASP_EN=0 */);
                 (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_GLOBAL_ENABLES, 0u);
-                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES, 0x00003322u);
+                (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES, 0x00003320u);
             } else if (pa->chip_type == O1AUDIO_PA_CS35L43_WOOFER) {
                 (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES,
                                     dsp_on ? 0x00003320u : CS35L_BLOCK_BST_EN_CLASS_H);
@@ -1539,16 +1575,33 @@ static inline O1AudStatus o1aud_smartpa_set_volume(
                 st->safety_clamp_hits++;
                 continue;
             }
-            /* Halo DSP VERIFIED (HALO_STATE==2, DACPCM1=DSP_TX1): energize CS35L45 muted, then RESUME + 0 dB! */
+            /* Halo DSP VERIFIED (HALO_STATE==9/2, DACPCM1=DSP_TX1): re-apply TDM7 ASP + BIT(27) ASP_EN + RESUME + 0 dB! */
             uint32_t pll_freq = (CS35L43_PLL_CFG_6144K << 5);
+            uint32_t rx1 = (uint32_t)(pa->tdm_slot & 7u);
+            uint32_t rx2 = (rx1 + 4u) & 7u;
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00002C04u /* REFCLK_INPUT */, (1u << 11) | pll_freq);
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00002C04u, pll_freq);
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00002C04u, pll_freq | (1u << 4));
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00002C0Cu /* GLOBAL_SAMPLE_RATE */, 0x00000003u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004804u /* ASP_CONTROL1 */, 0x00000028u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004808u /* ASP_CONTROL2 */, (32u << 24) | (32u << 16) | (0u << 8));
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000480Cu /* ASP_CONTROL3 */, 0x00000003u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004810u /* ASP_FRAME_CONTROL1 */, 0x03000000u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004814u /* ASP_FRAME_CONTROL2 */, 0x00000004u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004830u /* ASP_DATA_CONTROL1 */, 16u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004840u /* ASP_DATA_CONTROL5 */, 16u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004820u /* ASP_FRAME_CONTROL5 */, (rx2 << 8) | rx1);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004800u /* ASP_ENABLES1 */, 0x00030000u /* ASP_RX1|ASP_RX2 */);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00003400u /* SYNC_TX_RX_ENABLES */, 0x000F0200u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00006400u /* HVLV_CONFIG */, 0x00520017u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000F010u /* GPIO3_CTRL1 */, 0x40000001u);
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_DACPCM1_INPUT, 0x32u /* DSP_TX1 */);
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L45_REG_AMP_GAIN, 0x00002300u /* 19 dBV stock */);
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00007000u /* AMP_PCM_CONTROL */, 0x001044CFu /* 4ms MUTE */);
-            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000201Cu /* BLOCK_ENABLES2 */, 0x00000010u /* ASP_EN */);
-            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES, 0x00003323u);
+            /* CRITICAL FIX (verified stock cs35l45_dapm_widgets[11]): ASP_EN is BIT(27)=0x08000000 in 0x201C, BBPE_EN is BIT(13)=0x2000! */
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000201Cu /* BLOCK_ENABLES2 */, 0x0C002010u /* ASP_EN(b27)|b26|BBPE_EN(b13)|b4 */);
+            /* CRITICAL FIX (verified stock cs35l45_dapm_widgets[31]): BIT(1) of 0x2018 is NFR_EN (MUST be 0!) -> 0x3321! */
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_BLOCK_ENABLES, 0x00003321u /* IMON|VMON|BSTMON|BATTMON|BST=2|AMP, NFR=0! */);
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_GLOBAL_ENABLES, CS35L_GLOBAL_EN_BIT);
             target_vol[i] = 0;
             target_ag[i]  = 3u; /* 19 dBV */
@@ -1590,8 +1643,10 @@ static inline O1AudStatus o1aud_smartpa_set_volume(
 
         o1aud_cs35l43_config_tdm_48k_4ch(ops, st, pa);
         if (dsp_on) {
-            /* Keep CS35L43 DACPCM1 routed through Halo DSP TX5 (0x36 = "PCM Source"="DSP" in cs35l43.c!) */
+            /* Keep CS35L43 DACPCM1=DSP_TX5 (0x36), DACPCM2=DSP_TX6 (0x37), BLOCK_ENABLES2=0x01001010 (exact Android regmap!) */
             (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L_REG_DACPCM1_INPUT, 0x36u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x00004C08u /* DACPCM2_INPUT */, 0x37u);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, 0x0000201Cu /* BLOCK_ENABLES2 */, 0x01001010u);
         }
         (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_AMP_GAIN,
                             ((uint32_t)ag << 5) | (1u << 10));

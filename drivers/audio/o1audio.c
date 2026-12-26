@@ -96,6 +96,7 @@ typedef void    *HANDLE;
 #define IRP_MN_QUERY_STOP_DEVICE        0x05
 #define IRP_MN_CANCEL_STOP_DEVICE       0x06
 #define IRP_MN_SURPRISE_REMOVAL         0x17
+#define IRP_MN_SET_POWER                0x02
 
 #define DO_BUFFERED_IO                  0x00000004U
 #define DO_DEVICE_INITIALIZING          0x00000080U
@@ -489,13 +490,14 @@ typedef struct _O1AUDIO_EXT {
     /* Native Windows 11 PortCls WaveRT + Topology state */
     KMUTEX            pumpCtrlLock;       /* Serializes pump start/force-stop (NEVER taken by pump thread!) */
     uint32_t          portclsBound;
-    int32_t           ksVolDb16[2];       /* Windows KS volume L/R (16.16 dB, -48..0 dB) */
+    int32_t           ksVolDb16[2];       /* Windows KS volume L/R (16.16 dB, -66..0 dB) */
     uint32_t          ksMuted[2];         /* Windows KS mute L/R (0=unmuted, 1=muted) */
     volatile int32_t  ksGainQ15[2];       /* Lock-free per-channel Q15 software gain (0..32768) */
     uint32_t          topoLogCnt;         /* Rate-limited diagnostic trace counter */
     volatile LONG     waveStreamActive;   /* 1 while active WaveRT stream is in KSSTATE_RUN */
     volatile LONG     wavePumpState;      /* 0=STOPPED, 1=RUNNING/KEEPALIVE, 2=EXITING */
     volatile LONG     waveForceStop;      /* 1 to force immediate PA mute & ADSP shutdown */
+    volatile LONG     Removing;           /* 1 during PnP STOP/REMOVE to prevent re-arming pump */
     uint32_t          waveKeepAliveHits;  /* Count of instant 0ms warm-PA stream restarts */
     uint32_t          lastEvCnt;
     uint32_t          lastGpCnt;
@@ -1364,7 +1366,7 @@ static void aud_probe_hw_locked(O1AUDIO_EXT *e) {
     /* 6. Probe CS47L92 Madera Codec @ I2C2 0x1A (NEVER touches 0x75 buckboost2!) */
     (void)o1aud_codec_probe_init(&ops, &e->aud);
 
-    aud_log_str(e, "PROBE_V2 (" O1AUDIO_TAG_STR " v1.0.3.3) mldo7_ok="); aud_log_hex(e, e->vaEnOk, 2);
+    aud_log_str(e, "PROBE_V2 (" O1AUDIO_TAG_STR " v1.0.3.9) mldo7_ok="); aud_log_hex(e, e->vaEnOk, 2);
     aud_log_str(e, " pwr="); aud_log_hex(e, e->vaPwrReg, 2);
     aud_log_str(e, " vset="); aud_log_hex(e, e->vaVsetReg, 2);
     aud_log_str(e, " i2c_clk="); aud_log_hex(e, e->i2cClkMask, 4);
@@ -1431,8 +1433,8 @@ static void aud_teardown_hw_locked(O1AUDIO_EXT *e) {
         o1aud_smartpa_mute_all_and_powerdown(&ops, &e->aud);
         (void)o1aud_codec_set_headset_out(&ops, &e->aud, 0);
         (void)o1aud_codec_set_mic(&ops, &e->aud, O1AUDIO_MIC_OFF);
-        o1aud_ring_reset(&e->renderRing);
-        o1aud_ring_reset(&e->captureRing);
+        o1aud_ring_detach(&e->renderRing);
+        o1aud_ring_detach(&e->captureRing);
 
         if (e->renderDmaVa) {
             MmFreeContiguousMemorySpecifyCache(e->renderDmaVa, O1AUD_PCM_RING_DEFAULT_BYTES, 1);
@@ -2157,15 +2159,16 @@ static void aud_wavert_pump_worker(PVOID ctx) {
     uint32_t idle_blocks = 0u;
     uint32_t first_ur_blk = 0xFFFFu;
     int32_t  peak_abs   = 0;
+    int32_t  raw_peak_abs = 0;
     int adsp_started = 0;
 
     if (boot_rc == 0 && e->adspDma.va) {
-        /* Prefill 3 x 20ms silence periods (60ms) before starting ADSP clocks & waking 8 PAs */
+        /* Prefill 2 x 20ms silence periods (40ms) before starting ADSP clocks & waking 8 PAs */
         for (uint32_t i = 0u; i < O1AUD_SMEM_HEAD_SIZE; ++i) e->adspDma.va[i] = 0u;
         for (uint32_t i = 0u; i < (uint32_t)period_num * period_bytes; ++i)
             e->adspDma.va[O1AUD_SMEM_HEAD_SIZE + i] = 0u;
 
-        put_blocks = 3u;
+        put_blocks = 2u;
         o1aud_smem_write_head(e->adspDma.va, 0u, put_blocks, 0u, period_bytes);
         __asm__ volatile("dsb sy" ::: "memory");
 
@@ -2207,14 +2210,14 @@ static void aud_wavert_pump_worker(PVOID ctx) {
             }
             e->aud.active_route = O1AUDIO_ROUTE_SPEAKER;
 
-            /* Reconcile blocks consumed during ~20ms cold PA wake-up -> crisp 40ms (2-block) lead! */
+            /* Reconcile blocks consumed during ~20ms cold PA wake-up -> crisp 20ms (1-block) lead for instant chimes! */
             while (aud_ipc_poll_rx_locked(e, &e->rxMsg) == 1) {
                 if (e->rxMsg.hdr.cmd_id == O1AUD_ADSP_CMD_AUD_CTRL &&
                     e->rxMsg.hdr.func_id == O1AUD_ADSP_FUNC_WRITE) {
                     rel_blocks++;
                 }
             }
-            while (put_blocks < rel_blocks + 2u) {
+            while (put_blocks < rel_blocks + 1u) {
                 aud_memzero((void *)(e->adspDma.va + O1AUD_SMEM_HEAD_SIZE + (put_blocks % period_num) * period_bytes),
                             period_bytes);
                 __asm__ volatile("dsb sy" ::: "memory");
@@ -2266,6 +2269,11 @@ static void aud_wavert_pump_worker(PVOID ctx) {
 
             if (av >= period_bytes) {
                 (void)o1aud_ring_read(&e->renderRing, (uint8_t *)e->periodScratch, period_bytes);
+                for (uint32_t k = 0u; k < period_frames * 2u; k += 16u) {
+                    int32_t ra = (int32_t)e->periodScratch[k];
+                    if (ra < 0) ra = -ra;
+                    if (ra > raw_peak_abs) raw_peak_abs = ra;
+                }
                 int32_t gl = __atomic_load_n(&e->ksGainQ15[0], __ATOMIC_ACQUIRE);
                 int32_t gr = __atomic_load_n(&e->ksGainQ15[1], __ATOMIC_ACQUIRE);
                 (void)o1aud_condition_wavert_pcm16_gain(&e->waveCond, e->periodScratch, period_frames, gl, gr);
@@ -2280,6 +2288,11 @@ static void aud_wavert_pump_worker(PVOID ctx) {
                 /* Drain partial <20ms chime tail padded with zeros so short sounds NEVER clip off! */
                 aud_memzero(e->periodScratch, period_bytes);
                 (void)o1aud_ring_read(&e->renderRing, (uint8_t *)e->periodScratch, av);
+                for (uint32_t k = 0u; k < period_frames * 2u; k += 16u) {
+                    int32_t ra = (int32_t)e->periodScratch[k];
+                    if (ra < 0) ra = -ra;
+                    if (ra > raw_peak_abs) raw_peak_abs = ra;
+                }
                 int32_t gl = __atomic_load_n(&e->ksGainQ15[0], __ATOMIC_ACQUIRE);
                 int32_t gr = __atomic_load_n(&e->ksGainQ15[1], __ATOMIC_ACQUIRE);
                 (void)o1aud_condition_wavert_pcm16_gain(&e->waveCond, e->periodScratch, period_frames, gl, gr);
@@ -2346,7 +2359,9 @@ static void aud_wavert_pump_worker(PVOID ctx) {
     /* Clean shutdown: snapshot WUL & TUL hardware status BEFORE muting & powering down SmartPAs! */
     aud_lock(e);
     uint32_t pa_gs = 0u, pa_e1 = 0u, pa_e2 = 0u, pa_ac = 0u, pa_ast = 0u;
-    uint32_t tw_e1 = 0u, tw_ac = 0u, tw_mbx = 0u;
+    uint32_t tw_e1 = 0u, tw_e2 = 0u, tw_ac = 0u, tw_mbx = 0u, tw_gs = 0u, tw_blk = 0u, tw_blk2 = 0u;
+    uint32_t tw_hvlv = 0u, tw_bst = 0u, tw_g3 = 0u, tw_cspl = 0u, tw_extb = 0u;
+    uint32_t tw_asp = 0u, tw_dac = 0u, tw_arb = 0u;
     if (e->aud.pa_count > 0u && e->aud.pa[0].present) {
         (void)o1aud_pa_rd32(&ops, &e->aud, e->aud.pa[0].bus_id, e->aud.pa[0].addr7, CS35L43_REG_GLOBAL_STATUS, &pa_gs);
         (void)o1aud_pa_rd32(&ops, &e->aud, e->aud.pa[0].bus_id, e->aud.pa[0].addr7, CS35L43_REG_IRQ1_EINT_1, &pa_e1);
@@ -2358,9 +2373,26 @@ static void aud_wavert_pump_worker(PVOID ctx) {
         }
     }
     if (e->aud.pa_count > 2u && e->aud.pa[2].present) {
-        (void)o1aud_pa_rd32(&ops, &e->aud, e->aud.pa[2].bus_id, e->aud.pa[2].addr7, CS35L45_REG_IRQ1_EINT_1, &tw_e1);
-        (void)o1aud_pa_rd32(&ops, &e->aud, e->aud.pa[2].bus_id, e->aud.pa[2].addr7, CS35L45_REG_AMP_PCM_CONTROL, &tw_ac);
-        (void)o1aud_pa_rd32(&ops, &e->aud, e->aud.pa[2].bus_id, e->aud.pa[2].addr7, CS35L45_REG_DSP_MBOX_2, &tw_mbx);
+        uint8_t tb = e->aud.pa[2].bus_id, ta = e->aud.pa[2].addr7;
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_IRQ1_EINT_1,     &tw_e1);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_IRQ1_EINT_2,     &tw_e2);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_AMP_PCM_CONTROL, &tw_ac);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_DSP_MBOX_2,      &tw_mbx);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L_REG_GLOBAL_ENABLES,    &tw_gs);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L_REG_BLOCK_ENABLES,     &tw_blk);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_BLOCK_ENABLES2,  &tw_blk2);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_HVLV_CONFIG,     &tw_hvlv);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_BOOST_STATUS,    &tw_bst);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_GPIO3_CTRL1,     &tw_g3);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_ASP_ENABLES1,    &tw_asp);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L_REG_DACPCM1_INPUT,     &tw_dac);
+        (void)o1aud_pa_rd32(&ops, &e->aud, tb, ta, CS35L45_REG_STREAM_ARB_TX1,  &tw_arb);
+        if (e->haloDsp[2].running) {
+            (void)o1halo_read_xm_word(&ops, &e->aud, tb, ta, &e->haloDsp[2],
+                                      CS35L45_ALG_CSPL, CS35L45_CSPL_XM_STATE, &tw_cspl);
+            (void)o1halo_read_xm_word(&ops, &e->aud, tb, ta, &e->haloDsp[2],
+                                      CS35L45_ALG_CSPL, CS35L45_CSPL_XM_EXT_BST_CTRL_ACT, &tw_extb);
+        }
     }
     o1aud_smartpa_mute_all_and_powerdown(&ops, &e->aud);
     e->aud.active_route = O1AUDIO_ROUTE_MUTED;
@@ -2407,8 +2439,21 @@ static void aud_wavert_pump_worker(PVOID ctx) {
     aud_log_str(e, " ac="); aud_log_hex(e, pa_ac, 8);
     aud_log_str(e, " ast="); aud_log_hex(e, pa_ast, 2);
     aud_log_str(e, " te1="); aud_log_hex(e, tw_e1, 8);
+    aud_log_str(e, " te2="); aud_log_hex(e, tw_e2, 8);
     aud_log_str(e, " tac="); aud_log_hex(e, tw_ac, 8);
     aud_log_str(e, " tmbx="); aud_log_hex(e, tw_mbx, 2);
+    aud_log_str(e, " tgs="); aud_log_hex(e, tw_gs, 2);
+    aud_log_str(e, " tblk="); aud_log_hex(e, tw_blk, 4);
+    aud_log_str(e, " tblk2="); aud_log_hex(e, tw_blk2, 8);
+    aud_log_str(e, " tasp="); aud_log_hex(e, tw_asp, 8);
+    aud_log_str(e, " tdac="); aud_log_hex(e, tw_dac, 2);
+    aud_log_str(e, " tarb="); aud_log_hex(e, tw_arb, 4);
+    aud_log_str(e, " thvlv="); aud_log_hex(e, tw_hvlv, 8);
+    aud_log_str(e, " tbst="); aud_log_hex(e, tw_bst, 4);
+    aud_log_str(e, " tcspl="); aud_log_hex(e, tw_cspl, 2);
+    aud_log_str(e, " textb="); aud_log_hex(e, tw_extb, 2);
+    aud_log_str(e, " tg3="); aud_log_hex(e, tw_g3, 8);
+    aud_log_str(e, " rawPk="); aud_log_hex(e, (uint32_t)raw_peak_abs, 4);
     aud_log_str(e, " pk="); aud_log_hex(e, (uint32_t)peak_abs, 4);
     aud_log_str(e, "\r\n");
     aud_log_flush(e);
@@ -2417,9 +2462,14 @@ static void aud_wavert_pump_worker(PVOID ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-static int aud_wavert_ensure_pump(O1AUDIO_EXT *e) {
-    if (!e) return 0;
+static int aud_wavert_ensure_pump(O1AUDIO_EXT *e, O1_WAVERT_STREAM *s) {
+    if (!e || __atomic_load_n(&e->Removing, __ATOMIC_ACQUIRE)) return 0;
     (void)KeWaitForSingleObject(&e->pumpCtrlLock, 0, 0, 0, NULL);
+    if (__atomic_load_n(&e->Removing, __ATOMIC_ACQUIRE)) {
+        (void)KeReleaseMutex(&e->pumpCtrlLock, 0);
+        return 0;
+    }
+    e->activeStream = s;
     __atomic_store_n(&e->waveStreamActive, 1, __ATOMIC_RELEASE);
 
     LONG pst = __atomic_load_n(&e->wavePumpState, __ATOMIC_ACQUIRE);
@@ -2518,10 +2568,14 @@ static uint32_t aud_ws_release(void *This) {
     LONG r = __atomic_sub_fetch(&s->refCount, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
         aud_ws_stop_timer(s);
-        if (s->ext && s->ext->activeStream == s) {
-            __atomic_store_n(&s->ext->waveStreamActive, 0, __ATOMIC_RELEASE);
-            s->ext->activeStream = NULL;
-            (void)KeSetEvent(&s->ext->waveKickEvent, 0, 0);
+        if (s->ext) {
+            (void)KeWaitForSingleObject(&s->ext->pumpCtrlLock, 0, 0, 0, NULL);
+            if (s->ext->activeStream == s) {
+                __atomic_store_n(&s->ext->waveStreamActive, 0, __ATOMIC_RELEASE);
+                s->ext->activeStream = NULL;
+                (void)KeSetEvent(&s->ext->waveKickEvent, 0, 0);
+            }
+            (void)KeReleaseMutex(&s->ext->pumpCtrlLock, 0);
         }
         if (s->notifyTimer) {
             (void)ExDeleteTimer(s->notifyTimer, 1, 1, NULL);
@@ -2573,8 +2627,7 @@ static int32_t aud_ws_set_state(void *This, uint32_t state) {
     if (!e) return STATUS_UNSUCCESSFUL;
 
     if (state == O1_KSSTATE_RUN) {
-        e->activeStream = s;
-        if (!aud_wavert_ensure_pump(e)) {
+        if (!aud_wavert_ensure_pump(e, s)) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         uint32_t dma_sz = s->dmaSize ? s->dmaSize : 3840u;
@@ -2763,9 +2816,11 @@ static void aud_ws_free_buf(void *This, void *mdl, uint32_t sz) {
 static void aud_ws_get_hw_latency(void *This, O1_KSRTAUDIO_HWLATENCY *lat) {
     (void)This;
     if (lat) {
-        lat->FifoSize     = 7680u; /* 2 x 20ms ADSP ring cushion (40 ms @ 48 kHz 16-bit stereo) */
-        lat->ChipsetDelay = 960u;  /* 5 ms ADSP TDM7 DMA */
-        lat->CodecDelay   = 960u;  /* 5 ms Halo DSP + 4ms soft ramp */
+        /* MUST stay 0 (matching Microsoft SimpleAudioSample/SYSVAD): AudioDG allocates a 3840B
+         * (20ms) WaveRT buffer and REJECTS the entire audio endpoint if FifoSize >= dmaSize! */
+        lat->FifoSize     = 0u;
+        lat->ChipsetDelay = 0u;
+        lat->CodecDelay   = 0u;
     }
 }
 
@@ -3344,17 +3399,17 @@ static int32_t aud_topo_prop_volume(O1_PCPROPERTY_REQUEST *req) {
         } else {
             e->ksVolDb16[ch] = v;
         }
-        if (e->topoLogCnt < 24u) {
+        aud_topo_apply_live_gain(e);
+        if (e->topoLogCnt < 128u) {
             e->topoLogCnt++;
             aud_lock(e);
             aud_log_str(e, "TOPO_VOL_SET ch="); aud_log_hex(e, ch, 2);
             aud_log_str(e, " v="); aud_log_hex(e, (uint32_t)v, 8);
-            aud_log_str(e, " edb="); aud_log_hex(e, (uint32_t)o1aud_ks_vol_to_eighth_db(v), 4);
+            aud_log_str(e, " q15="); aud_log_hex(e, (uint32_t)o1aud_ks_vol_to_gain_q15(v, e->ksMuted[0]), 4);
             aud_log_str(e, "\r\n");
             aud_log_flush(e);
             aud_unlock(e);
         }
-        aud_topo_apply_live_gain(e);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -3391,7 +3446,7 @@ static int32_t aud_topo_prop_mute(O1_PCPROPERTY_REQUEST *req) {
         } else {
             e->ksMuted[ch] = m;
         }
-        if (e->topoLogCnt < 24u) {
+        if (e->topoLogCnt < 128u) {
             e->topoLogCnt++;
             aud_lock(e);
             aud_log_str(e, "TOPO_MUTE_SET ch="); aud_log_hex(e, ch, 2);
@@ -3646,8 +3701,8 @@ static NTSTATUS aud_pc_start_device(DEVICE_OBJECT *dev, IRP *irp, PVOID resList)
         if (!g_ext) return STATUS_INSUFFICIENT_RESOURCES;
         aud_memzero(g_ext, sizeof(*g_ext));
         g_ext->Fdo = dev;
-        g_ext->ksVolDb16[0] = -12 * 65536; /* Safe -12 dB Windows (~50%) -> Q15 smooth gain */
-        g_ext->ksVolDb16[1] = -12 * 65536;
+        g_ext->ksVolDb16[0] = -17 * 65536; /* Safe -17 dB Windows (~30% -> -31 dB Xiaomi stock curve) */
+        g_ext->ksVolDb16[1] = -17 * 65536;
         g_ext->ksMuted[0]   = 0u;
         g_ext->ksMuted[1]   = 0u;
         g_ext->ksGainQ15[0] = o1aud_ks_vol_to_gain_q15(g_ext->ksVolDb16[0], 0u);
@@ -3661,6 +3716,7 @@ static NTSTATUS aud_pc_start_device(DEVICE_OBJECT *dev, IRP *irp, PVOID resList)
         g_ext->SharedSyncEvent = IoCreateSynchronizationEvent(&evName, &g_ext->SharedSyncHandle);
         o1aud_state_init(&g_ext->aud, O1AUDIO_TARGET_ID);
     }
+    __atomic_store_n(&g_ext->Removing, 0, __ATOMIC_RELEASE);
 
     if (!g_ctl_dev && dev->DriverObject) {
         UNICODE_STRING devName, symName;
@@ -3718,7 +3774,7 @@ static NTSTATUS aud_pc_start_device(DEVICE_OBJECT *dev, IRP *irp, PVOID resList)
 
     g_ext->portclsBound = 1u;
     aud_lock(g_ext);
-    aud_log_str(g_ext, "PORTCLS_OK WaveSpeaker + TopologySpeaker registered (v1.0.3.3)\r\n");
+    aud_log_str(g_ext, "PORTCLS_OK WaveSpeaker + TopologySpeaker registered (v1.0.3.9)\r\n");
     aud_log_flush(g_ext);
     aud_unlock(g_ext);
 
@@ -3749,15 +3805,20 @@ static NTSTATUS aud_dispatch_power(DEVICE_OBJECT *dev, IRP *irp) {
         IofCompleteRequest(irp, IO_NO_INCREMENT);
         return STATUS_SUCCESS;
     }
-    if (g_ext) {
-        aud_wavert_force_stop_pump(g_ext);
-        aud_lock(g_ext);
-        if (g_ext->HwMapped && !g_ext->aud.master_muted) {
-            O1AudOps ops;
-            aud_make_ops(g_ext, &ops);
-            o1aud_smartpa_mute_all_and_powerdown(&ops, &g_ext->aud);
+    IO_STACK_LOCATION *sp = irp->Tail.Overlay.CurrentStackLocation;
+    if (g_ext && sp->MinorFunction == IRP_MN_SET_POWER) {
+        ULONG pwrState = (ULONG)(ULONG_PTR)sp->Parameters.Others.Arg3;
+        /* PowerSystemWorking==1 / PowerDeviceD0==1; only mute when entering low-power (>1) */
+        if (pwrState > 1u) {
+            aud_wavert_force_stop_pump(g_ext);
+            aud_lock(g_ext);
+            if (g_ext->HwMapped && !g_ext->aud.master_muted) {
+                O1AudOps ops;
+                aud_make_ops(g_ext, &ops);
+                o1aud_smartpa_mute_all_and_powerdown(&ops, &g_ext->aud);
+            }
+            aud_unlock(g_ext);
         }
-        aud_unlock(g_ext);
     }
     return g_pc_power ? g_pc_power(dev, irp) : PcDispatchIrp(dev, irp);
 }
@@ -3773,13 +3834,25 @@ static NTSTATUS aud_dispatch_pnp(DEVICE_OBJECT *dev, IRP *irp) {
     UCHAR minor = sp->MinorFunction;
     if (minor == IRP_MN_STOP_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL || minor == IRP_MN_REMOVE_DEVICE) {
         if (g_ext) {
+            __atomic_store_n(&g_ext->Removing, 1, __ATOMIC_RELEASE);
             aud_wavert_force_stop_pump(g_ext);
             aud_stop_worker(g_ext);
+            aud_lock(g_ext);
+            if (g_ext->HwMapped) {
+                O1AudOps ops;
+                aud_make_ops(g_ext, &ops);
+                o1aud_smartpa_mute_all_and_powerdown(&ops, &g_ext->aud);
+            }
+            aud_unlock(g_ext);
+        }
+        /* Let PortCls tear down all active WaveRT streams BEFORE freeing DMA rings & MMIO! */
+        NTSTATUS st = g_pc_pnp ? g_pc_pnp(dev, irp) : PcDispatchIrp(dev, irp);
+        if (g_ext) {
+            aud_wavert_force_stop_pump(g_ext);
             aud_lock(g_ext);
             aud_teardown_hw_locked(g_ext);
             aud_unlock(g_ext);
         }
-        NTSTATUS st = g_pc_pnp ? g_pc_pnp(dev, irp) : PcDispatchIrp(dev, irp);
         if (minor == IRP_MN_REMOVE_DEVICE) {
             aud_cleanup_ctl_and_ext();
         }

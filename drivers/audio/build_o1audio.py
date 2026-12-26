@@ -15,17 +15,16 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import os
 SCRIPT_DIR = Path(__file__).resolve().parent
-ROOT = SCRIPT_DIR if (SCRIPT_DIR / "o1audio.c").exists() else SCRIPT_DIR.parent
-REPO_ROOT = ROOT.parents[1] if (ROOT.parents[1] / "tools").exists() else ROOT.parent
-TOOLS_DIR = REPO_ROOT / "tools"
+ROOT = SCRIPT_DIR.parent
+STAGING = ROOT.parent
+TOOLS_DIR = STAGING / "p3_tools"
 if not (TOOLS_DIR / "o1_cat_signer.py").exists():
-    TOOLS_DIR = ROOT.parent / "p3_tools"
+    TOOLS_DIR = STAGING.parent / "scripts"
 sys.path.insert(0, str(TOOLS_DIR))
 import o1_cat_signer as signer
 
-SRC_DIR = ROOT if (ROOT / "o1audio.c").exists() else (ROOT / "src")
+SRC_DIR = ROOT / "src"
 SRC_C = SRC_DIR / "o1audio.c"
 SRC_CTL_C = SRC_DIR / "o1audioctl.c"
 SRC_INF = SRC_DIR / "o1audio.inf"
@@ -40,8 +39,8 @@ LLD_LINK = LLVM_BIN / "lld-link.exe"
 LLVM_READOBJ = LLVM_BIN / "llvm-readobj.exe"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump.exe"
 
-REF_NTOS_EXE = Path(os.environ.get("O1_NTOSKRNL", r"C:\Windows\System32\ntoskrnl.exe"))
-REF_PORTCLS_SYS = Path(os.environ.get("O1_PORTCLS", r"C:\Windows\System32\drivers\portcls.sys"))
+REF_NTOS_EXE = Path(r"F:\WOA\jinghu_woa\v2_reboot\out\build\stock_p1\ntoskrnl.exe")
+REF_PORTCLS_SYS = Path(r"F:\WOA\jinghu_woa\v2_reboot\out\audio_refs\win_sys\portcls.sys")
 CACHED_NTOS_EXPORTS = TOOLS_DIR / "ntoskrnl_26200_exports.txt"
 
 NTOS_DEF = """LIBRARY ntoskrnl.exe
@@ -154,6 +153,13 @@ typedef struct {
     uint32_t pa_ipk[2][128];
     uint32_t pa_pcm45[2][128];
     uint32_t pa_mbox[2][128];
+    uint32_t pa_hvlv[2][128];
+    uint32_t pa_sync[2][128];
+    uint32_t pa_delta_cmd[2][128];
+    uint32_t pa_blk2[2][128];
+    uint32_t pa_asp_en1[2][128];
+    uint32_t pa_classh3[2][128];
+    uint32_t pa_bst_ramp[2][128];
 
     /* Virtual Halo DSP XMEM (32K words) per simulated test chip */
     uint32_t halo_xm[16384];
@@ -290,7 +296,23 @@ static int mock_i2c_wr32_be(void *c, uint8_t bus, uint8_t addr7, uint32_t reg32,
         if (reg32 == CS35L_REG_ASP_CONTROL3)     h->pa_hiz[bus][addr7] = val;
         if (reg32 == CS35L43_REG_BST_IPK_CTL)    h->pa_ipk[bus][addr7] = val;
         if (reg32 == CS35L_REG_DACPCM1_INPUT)    h->pa_hpf[bus][addr7] = val;
+        if (reg32 == CS35L45_REG_HVLV_CONFIG)    h->pa_hvlv[bus][addr7] = val;
+        if (reg32 == CS35L45_REG_SYNC_TX_RX_ENABLES) h->pa_sync[bus][addr7] = val;
+        if (reg32 == CS35L45_REG_BLOCK_ENABLES2) h->pa_blk2[bus][addr7] = val;
+        if (reg32 == CS35L45_REG_ASP_ENABLES1)   h->pa_asp_en1[bus][addr7] = val;
+        if (reg32 == CS35L45_REG_CLASSH_CONFIG3) h->pa_classh3[bus][addr7] = val;
+        if (reg32 == CS35L45_REG_BOOST_RAMP_CFG) h->pa_bst_ramp[bus][addr7] = val;
         if (reg32 == CS35L43_REG_DSP_MBOX_1 || reg32 == CS35L45_REG_DSP_VIRT1_MBOX_1) h->pa_mbox[bus][addr7] = val;
+        if (reg32 >= O1HALO_BASE_XM_UNPACK24 && reg32 < O1HALO_BASE_XM_UNPACK24 + sizeof(h->halo_xm)) {
+            uint32_t idx = (reg32 - O1HALO_BASE_XM_UNPACK24) / 4u;
+            h->halo_xm[idx] = val;
+            /* Record CSPL_COMMAND=8 (delta apply) & clear CSPL_STATE (idx+1) to 0 like live silicon! */
+            if (addr7 <= 0x33u && val == CS35L45_CSPL_CMD_LOAD_DELTA) {
+                h->pa_delta_cmd[bus][addr7] = val;
+                if (idx + 1u < 16384u) h->halo_xm[idx + 1u] = 0u;
+            }
+            return 0;
+        }
         if (reg32 == O1HALO_REG_CCM_CORE_CONTROL) {
             h->halo_core_ctrl[bus][addr7] = val;
             /* Simulate Halo core boot: REQUIRES BIT(7) O1HALO_CCM_PM_REMAP (0x80) + CORE_EN (0x01) = 0x81!
@@ -436,7 +458,7 @@ static void test_smartpa_antiburn_guardrails(void) {
               "PA stays muted & powered down after init");
         CHECK(g_hw.pa_hiz[jst.pa[i].bus_id][jst.pa[i].addr7] == 3u, "PA ASP SDOUT HiZ=3");
         if (jst.pa[i].chip_type == O1AUDIO_PA_CS35L43_WOOFER) {
-            CHECK(g_hw.pa_vpbr[jst.pa[i].bus_id][jst.pa[i].addr7] == 0x00005307u, "CS35L43 VPBR matches live_fdt.dts (0x5307)");
+            CHECK(g_hw.pa_vpbr[jst.pa[i].bus_id][jst.pa[i].addr7] == 0x02005307u, "CS35L43 VPBR matches live Android regmap (0x02005307)");
             CHECK(g_hw.pa_ipk[jst.pa[i].bus_id][jst.pa[i].addr7] == 0x18u, "CS35L43 BST_IPK 2000mA == ((2000-1600)/50)+0x10 = 0x18");
             CHECK(g_hw.pa_hpf[jst.pa[i].bus_id][jst.pa[i].addr7] == CS35L43_INPUT_SRC_ASPRX1, "CS35L43 DACPCM1=ASPRX1");
             CHECK(((g_hw.pa_vol[jst.pa[i].bus_id][jst.pa[i].addr7] >> 3) & 0x7FFu) == CS35L43_AMP_VOL_MUTE_CODE,
@@ -643,6 +665,8 @@ static void test_adsp_mbx_and_vol_encoding(void) {
     CHECK(si->port_info.port_id == (O1AUD_ADSP_PORT_BIT_IIS7 | O1AUD_ADSP_PORT_BIT_IIS8), "ADSP TDM7+8 port mask");
     CHECK(si->port_info.dl_peri_sel.i2s7_slot == 0x0Fu && si->port_info.dl_peri_sel.i2s8_slot == 0x0Fu,
           "ADSP TDM7+8 4ch slot masks exact");
+    CHECK(si->port_info.dai_info.bit_width == 16u && si->port_info.dl_peri_sel.ch_map_info0 == 0x00001221u,
+          "ADSP TDM7 16-bit DAI aligned with 16-bit stream & landscape 4L/4R 0x1221 channel map");
 
     /* Mailbox ring init / put / get */
     static uint8_t mbx_mem[O1AUD_ADSP_MBX_SIZE];
@@ -681,17 +705,31 @@ static void test_adsp_mbx_and_vol_encoding(void) {
     CHECK(o1aud_cs35l_devid_is_valid(O1AUDIO_PA_CS35L43_WOOFER, 0xFFFFFFFFu) == 0, "CS35L43 0xFFFFFFFF rejected");
     CHECK(o1aud_cs35l_devid_is_valid(O1AUDIO_PA_CS35L43_WOOFER, 0x00123456u) == 0, "CS35L43 non-Cirrus rejected");
 
-    /* Test 6: PortCls WaveRT ABI, safe KS volume ceiling & continuous sine generator */
+    /* Test 6: PortCls WaveRT ABI, safe KS volume ceiling & Xiaomi Pad 7 Ultra speaker curve */
     CHECK(o1aud_ks_vol_to_eighth_db(0) == -120, "KS 0 dB (100%%) clamped to -15.0 dB (-120 eighth-dB)");
     CHECK(o1aud_ks_vol_to_eighth_db(12 * 65536) == -120, "KS +12 dB clamped to -15.0 dB");
-    CHECK(o1aud_ks_vol_to_eighth_db(-12 * 65536) == -192, "KS -12 dB (50%%) maps to -24.0 dB (-192 eighth-dB)");
+    CHECK(o1aud_ks_vol_to_eighth_db(-12 * 65536) == -192, "KS -12 dB maps to -24.0 dB (-192 eighth-dB)");
     CHECK(o1aud_ks_vol_to_eighth_db(-20 * 65536) == -240, "KS -20 dB maps to -30.0 dB (-240 eighth-dB)");
-    CHECK(o1aud_ks_vol_to_eighth_db(-60 * 65536) == -1024, "KS -60 dB (0%%) maps to hardware mute (-1024)");
-    CHECK(o1aud_ks_vol_to_gain_q15(0, 0u) == 32768, "KS 0 dB Q15 gain == 32768 (unity)");
+    CHECK(o1aud_ks_vol_to_eighth_db(-66 * 65536) == -1024, "KS -66 dB (0%%) maps to hardware mute (-1024)");
+    CHECK(o1aud_ks_vol_to_gain_q15(0, 0u) == 31656, "KS 0 dB (100%%) Q15 gain == 31656 (-0.3 dB Xiaomi stock)");
     CHECK(o1aud_ks_vol_to_gain_q15(0, 1u) == 0, "KS muted Q15 gain == 0");
-    CHECK(o1aud_ks_vol_to_gain_q15(-60 * 65536, 0u) == 0, "KS -60 dB Q15 gain == 0");
-    CHECK(o1aud_ks_vol_to_gain_q15(-12 * 65536, 0u) > 13000 && o1aud_ks_vol_to_gain_q15(-12 * 65536, 0u) < 17000,
-          "KS -12 dB Q15 gain follows smooth -6.5 dB (0.55x) curve");
+    CHECK(o1aud_ks_vol_to_gain_q15(-66 * 65536, 0u) == 0, "KS -66 dB (0%%) Q15 gain == 0");
+    CHECK(o1aud_ks_vol_to_gain_q15(-10 * 65536, 0u) >= 2800 && o1aud_ks_vol_to_gain_q15(-10 * 65536, 0u) <= 3100,
+          "KS -10 dB (~50%% slider) Q15 gain matches Xiaomi stock -20.8 dB (~2923)");
+    CHECK(o1aud_ks_vol_to_gain_q15(-32 * 65536, 0u) >= 75 && o1aud_ks_vol_to_gain_q15(-32 * 65536, 0u) <= 100,
+          "KS -32 dB (~10%% slider) Q15 gain matches Xiaomi stock -51.5 dB (~86)");
+    CHECK(o1aud_ks_vol_to_gain_q15(-50 * 65536 - 32768, 0u) >= 6 && o1aud_ks_vol_to_gain_q15(-50 * 65536 - 32768, 0u) <= 10,
+          "KS -50.5 dB (~2%% slider) Q15 gain matches Xiaomi stock -73.0 dB (~7)");
+    {
+        int mono_ok = 1;
+        int32_t prev = 32768;
+        for (int32_t db_q = 0; db_q >= -66 * 65536; db_q -= 16384) {
+            int32_t g = o1aud_ks_vol_to_gain_q15(db_q, 0u);
+            if (g > prev || g < 0) { mono_ok = 0; break; }
+            prev = g;
+        }
+        CHECK(mono_ok, "Xiaomi Pad 7 Ultra speaker Q15 volume curve is strictly monotonic 0..100%%");
+    }
     CHECK(o1_guid_eq(&O1_CLSID_PortWaveRT, &O1_CLSID_PortWaveRT) == 1, "GUID eq self");
     CHECK(o1_guid_eq(&O1_CLSID_PortWaveRT, &O1_CLSID_PortTopology) == 0, "GUID neq other");
     static int16_t per_buf[960 * 2];
@@ -754,14 +792,10 @@ static void test_halo_dsp_real_fw_and_fail_closed(void) {
     CHECK(o1aud_smartpa_init_one(&ops, &st, 2u) == O1AUD_OK, "TUL init ok");
     CHECK(o1aud_smartpa_init_one(&ops, &st, 3u) == O1AUD_OK, "TUR init ok");
 
-    /* 1. Boot user-extracted CS35L43 WMFW + WUL BIN + ReDC (optional when OEM fw dir is present) */
-    uint32_t w43_n = load_host_file("fw\\cs35l43-dsp1-spk-prot.wmfw", wmfw_buf, sizeof(wmfw_buf));
-    uint32_t b43_n = load_host_file("fw\\WUL-cs35l43-dsp1-spk-prot.bin", bin1_buf, sizeof(bin1_buf));
-    if (w43_n == 0u || b43_n == 0u) {
-        printf("[SKIP] Optional stock OEM Halo DSP fw not present in ./fw (user extracts from device /odm/firmware/)\n");
-        return;
-    }
-    CHECK(w43_n == 39184u && b43_n > 13000u, "Loaded stock CS35L43 wmfw + WUL bin");
+    /* 1. Boot REAL CS35L43 WMFW + WUL BIN + ReDC 13497 */
+    uint32_t w43_n = load_host_file("F:\\WOA\\jinghu_woa\\v2_reboot\\out\\audio_fw_jinghu\\cs35l43-dsp1-spk-prot.wmfw", wmfw_buf, sizeof(wmfw_buf));
+    uint32_t b43_n = load_host_file("F:\\WOA\\jinghu_woa\\v2_reboot\\out\\audio_fw_jinghu\\WUL-cs35l43-dsp1-spk-prot.bin", bin1_buf, sizeof(bin1_buf));
+    CHECK(w43_n == 39184u && b43_n > 13000u, "Loaded real stock CS35L43 wmfw + WUL bin");
     CHECK(o1halo_boot_one_pa(&ops, &st, 0u, wmfw_buf, w43_n, bin1_buf, b43_n, NULL, 0u, 13497u, &hi43) == O1AUD_OK,
           "CS35L43 WUL Halo DSP boot ok");
     CHECK(hi43.running == 1u && hi43.halo_state == 2u && hi43.fw_id == 0x1820D6u && hi43.n_algs == 29u,
@@ -770,9 +804,9 @@ static void test_halo_dsp_real_fw_and_fail_closed(void) {
           "CS35L43 WUL routed DACPCM1=DSP_TX5 (0x36), BST_IPK=4000mA (0x40), ReDC applied");
 
     /* 2. Boot REAL CS35L45 WMFW + TUL BIN + TUL DELTA-MUSIC BIN + ReDC 4807 */
-    uint32_t w45_n = load_host_file("fw\\cs35l45-dsp1-spk-prot.wmfw", wmfw_buf, sizeof(wmfw_buf));
-    uint32_t b45_n = load_host_file("fw\\TUL-cs35l45-dsp1-spk-prot.bin", bin1_buf, sizeof(bin1_buf));
-    uint32_t d45_n = load_host_file("fw\\TUL-cs35l45-delta-music-spk-prot.bin", bin2_buf, sizeof(bin2_buf));
+    uint32_t w45_n = load_host_file("F:\\WOA\\jinghu_woa\\v2_reboot\\out\\audio_fw_jinghu\\cs35l45-dsp1-spk-prot.wmfw", wmfw_buf, sizeof(wmfw_buf));
+    uint32_t b45_n = load_host_file("F:\\WOA\\jinghu_woa\\v2_reboot\\out\\audio_fw_jinghu\\TUL-cs35l45-dsp1-spk-prot.bin", bin1_buf, sizeof(bin1_buf));
+    uint32_t d45_n = load_host_file("F:\\WOA\\jinghu_woa\\v2_reboot\\out\\audio_fw_jinghu\\TUL-cs35l45-delta-music-spk-prot.bin", bin2_buf, sizeof(bin2_buf));
     CHECK(w45_n == 41264u && b45_n == 7756u && d45_n == 3408u, "Loaded real stock CS35L45 wmfw + TUL bin + delta-music bin");
     CHECK(o1halo_boot_one_pa(&ops, &st, 2u, wmfw_buf, w45_n, bin1_buf, b45_n, bin2_buf, d45_n, 4807u, &hi45_ok) == O1AUD_OK,
           "CS35L45 TUL Halo DSP boot ok");
@@ -780,6 +814,10 @@ static void test_halo_dsp_real_fw_and_fail_closed(void) {
           "CS35L45 TUL HALO_STATE==9 + MBOX_2==1 (PAUSED), fw_id=0x4FA00, 6 algs resolved");
     CHECK(g_hw.pa_hpf[0][0x30] == 0x32u && hi45_ok.tuned == 2u && hi45_ok.cal_applied == 1u,
           "CS35L45 TUL routed DACPCM1=DSP_TX1 (0x32), base+delta tuned, ReDC applied");
+    CHECK(g_hw.pa_hvlv[0][0x30] == 0x00520017u && g_hw.pa_sync[0][0x30] == 0x000F0200u &&
+          g_hw.pa_classh3[0][0x30] == 0x801C017Au && g_hw.pa_bst_ramp[0][0x30] == 0x000000FFu &&
+          g_hw.pa_delta_cmd[0][0x30] == CS35L45_CSPL_CMD_LOAD_DELTA,
+          "CS35L45 TUL configured Boost_errata_patch (0x6410=0x801C017A, 0x3814=0xFF), HVLV=3, SYNC & CSPL_COMMAND=8");
 
     /* 3. FAIL-CLOSED TEST: Simulate TUR (0x31) failing HALO_STATE -> MUST STAY LOCKED MUTED! */
     g_hw.halo_fail_addr7 = 0x31u;
@@ -797,19 +835,36 @@ static void test_halo_dsp_real_fw_and_fail_closed(void) {
           "WUL BLOCK_ENABLES=0x3321 (VMON/IMON) & AUDIO_PLAY sent");
     CHECK(st.pa[2].amp_enabled == 1u && st.pa[2].muted == 0u && g_hw.pa_pcm45[0][0x30] == CS35L45_AMP_PCM_0DB_15MS,
           "TUL active at stock protected 0.0 dB / 19 dBV");
-    CHECK(g_hw.pa_pwr2[0][0x30] == 0x00003323u && g_hw.pa_mbox[0][0x30] == CS35L45_MBOX_CMD_RESUME,
-          "TUL BLOCK_ENABLES=0x3323 (VMON/IMON) & RESUME sent");
+    CHECK(g_hw.pa_pwr2[0][0x30] == 0x00003321u && g_hw.pa_blk2[0][0x30] == 0x0C002010u &&
+          g_hw.pa_asp_en1[0][0x30] == 0x00030000u && g_hw.pa_mbox[0][0x30] == CS35L45_MBOX_CMD_RESUME,
+          "TUL BLOCK_ENABLES=0x3321 (NFR=0), BLOCK_ENABLES2=0x0C002010 (ASP_EN b27 + BBPE b13!), ASP_EN1=0x30000 & RESUME sent");
     CHECK(st.pa[3].amp_enabled == 0u && st.pa[3].muted == 1u && g_hw.pa_pwr1[0][0x31] == 0u && g_hw.pa_hpf[0][0x31] == 0u,
           "IRON LAW: Failed TUR tweeter stayed PERMANENTLY HARDWARE MUTED during unmute!");
 
-    /* 5. Clean power-down: both WUL and TUL mute & pause cleanly */
+    /* 5. Clean power-down: both WUL and TUL mute & pause cleanly (and TUL clears ASP_EN b27) */
     o1aud_smartpa_mute_all_and_powerdown(&ops, &st);
     CHECK(g_hw.pa_pwr1[0][0x40] == 0u && g_hw.pa_pwr1[0][0x30] == 0u &&
+          g_hw.pa_blk2[0][0x30] == 0x04000010u &&
           g_hw.pa_mbox[0][0x40] == CS35L43_MBOX_CMD_AUDIO_PAUSE &&
           g_hw.pa_mbox[0][0x30] == CS35L45_MBOX_CMD_PAUSE,
-          "Mute-all sent AUDIO_PAUSE/PAUSE & GLOBAL_EN=0 to both CS35L43 and CS35L45");
+          "Mute-all sent AUDIO_PAUSE/PAUSE, ASP_EN=0 & GLOBAL_EN=0 to both CS35L43 and CS35L45");
 
-    printf("[PASS] Real stock CS35L43/CS35L45 Halo DSP WMFW/BIN boot + 8-speaker path + fail-closed tweeter lock verified!\n");
+    /* 6. Regression test for v1.0.3.3 PnP REMOVE_DEVICE 0x50 BSOD:
+     *    o1aud_ring_detach() MUST zero & clear buf/cap so repeated o1aud_ring_reset/write/read
+     *    after freeing DMA buffer are 100% safe NULL no-ops! */
+    static uint8_t detach_buf[256];
+    O1AudPcmRing dr;
+    o1aud_ring_init(&dr, detach_buf, sizeof(detach_buf));
+    uint8_t sample[8] = {1,2,3,4,5,6,7,8};
+    CHECK(o1aud_ring_write(&dr, sample, sizeof(sample)) == sizeof(sample), "ring write before detach");
+    o1aud_ring_detach(&dr);
+    CHECK(dr.buf == NULL && dr.cap == 0u && detach_buf[0] == 0u && detach_buf[7] == 0u,
+          "o1aud_ring_detach zeros backing buffer and clears buf/cap");
+    o1aud_ring_reset(&dr);
+    CHECK(o1aud_ring_write(&dr, sample, sizeof(sample)) == 0u, "ring write after detach is safe no-op");
+    CHECK(o1aud_ring_read(&dr, sample, sizeof(sample)) == 0u, "ring read after detach is safe no-op");
+
+    printf("[PASS] Real stock CS35L43/CS35L45 Halo DSP WMFW/BIN boot + 8-speaker path + fail-closed tweeter lock + PnP detach verified!\n");
 }
 
 void mainCRTStartup(void) {
@@ -987,8 +1042,7 @@ def build_target(target: str, ntos_lib: Path, pc_lib: Path, ntos_exps: set[str],
             "XRING O1 Audio Subsystem (SmartPA + CS47L92 + HL5281)",
             "Xiaomi Pad 7 Ultra Audio Subsystem (8x SmartPA + CS47L92 + HL5281)",
         )
-        fw_env = os.environ.get("O1_AUDIO_FW_DIR", "")
-        fw_src = Path(fw_env) if fw_env else (ROOT / "fw")
+        fw_src = Path(r"F:\WOA\jinghu_woa\v2_reboot\out\audio_fw_jinghu")
         fw_dst = pkg_dir / "fw"
         fw_dst.mkdir(parents=True, exist_ok=True)
         for fw_name in (
@@ -1009,9 +1063,10 @@ def build_target(target: str, ntos_lib: Path, pc_lib: Path, ntos_exps: set[str],
             "crus_calr.bin",
         ):
             src_f = fw_src / fw_name
-            if src_f.is_file():
-                (fw_dst / fw_name).write_bytes(src_f.read_bytes())
-        print("[INFO] jinghu/o1audio/fw: copy user-extracted OEM Halo DSP .wmfw/.bin & crus_calr.bin via O1_AUDIO_FW_DIR if desired")
+            if not src_f.is_file():
+                raise RuntimeError(f"Missing jinghu stock Halo DSP firmware: {src_f}")
+            (fw_dst / fw_name).write_bytes(src_f.read_bytes())
+        print(f"[OK] jinghu/o1audio/fw: staged 15 stock Halo DSP firmware & ReDC calibration files")
     else:
         inf_txt = inf_txt.replace(
             "XRING O1 Audio Subsystem (SmartPA + CS47L92 + HL5281)",

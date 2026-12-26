@@ -112,14 +112,22 @@ extern "C" {
 #define CS35L43_ALG_PROTECT_LITE            0x0005F210u /* CAL_R_SEL   @ +0x0193 */
 #define CS35L43_ALG_ACT_BOOT                0x0005F224u /* ALLOW_ACT_BOOT @ +0x001E */
 
-/* CS35L45 Registers, Patches, Routing & Mailbox (verified against cs35l45.h / cs35l45-tables.c) */
+/* CS35L45 Registers, Patches, Routing & Mailbox (verified against cs35l45.h / xring_audio_hw_third.ko / TUL_0-0030.txt) */
 #define CS35L45_REG_BLOCK_ENABLES2          0x0000201Cu
 #define CS35L45_REG_ERROR_RELEASE           0x00002034u
+#define CS35L45_REG_SYNC_GPIO1              0x00002430u
+#define CS35L45_REG_INTB_GPIO2_MCLK_REF     0x00002434u
+#define CS35L45_REG_GPIO3                   0x00002438u
 #define CS35L45_REG_REFCLK_INPUT            0x00002C04u
 #define CS35L45_REG_GLOBAL_SAMPLE_RATE      0x00002C0Cu
+#define CS35L45_REG_SYNC_TX_RX_ENABLES      0x00003400u
 #define CS35L45_REG_BOOST_CCM_CFG           0x00003808u
 #define CS35L45_REG_BOOST_DCM_CFG           0x0000380Cu
+#define CS35L45_REG_BOOST_RAMP_CFG          0x00003814u
 #define CS35L45_REG_BOOST_OV_CFG            0x0000382Cu
+#define CS35L45_REG_BOOST_STATUS            0x00003834u
+#define CS35L45_REG_AMP_ERR_VOL_SEL         0x00006000u
+#define CS35L45_REG_TEMP_WARN_THLD          0x00006020u
 #define CS35L45_REG_BPE_INST_THLD           0x00006064u
 #define CS35L45_REG_BPE_INST_ATTN           0x00006068u
 #define CS35L45_REG_BPE_INST_ATK_RATE       0x00006074u
@@ -132,10 +140,16 @@ extern "C" {
 #define CS35L45_REG_BST_BPE_INST_HOLD_TIME  0x00003C10u
 #define CS35L45_REG_BST_BPE_INST_RLS_RATE   0x00003C14u
 #define CS35L45_REG_BST_BPE_MISC_CONFIG     0x00003C20u
+#define CS35L45_REG_BST_BPE_IL_LIM_THLD     0x00003C24u
+#define CS35L45_REG_BST_BPE_IL_LIM_DLY      0x00003C28u
 #define CS35L45_REG_ASP_ENABLES1            0x00004800u
+#define CS35L45_REG_ASP_CONTROL1            0x00004804u
 #define CS35L45_REG_ASP_CONTROL2            0x00004808u
 #define CS35L45_REG_ASP_CONTROL3            0x0000480Cu
+#define CS35L45_REG_ASP_FRAME_CONTROL1      0x00004810u
+#define CS35L45_REG_ASP_FRAME_CONTROL2      0x00004814u
 #define CS35L45_REG_ASP_FRAME_CONTROL5      0x00004820u
+#define CS35L45_REG_ASP_DATA_CONTROL1       0x00004830u
 #define CS35L45_REG_ASP_DATA_CONTROL5       0x00004840u
 #define CS35L45_REG_DSP1RX1_INPUT           0x00004C40u
 #define CS35L45_REG_DSP1RX2_INPUT           0x00004C44u
@@ -145,16 +159,30 @@ extern "C" {
 #define CS35L45_REG_DSP1RX6_INPUT           0x00004C54u
 #define CS35L45_REG_DSP1RX7_INPUT           0x00004C58u
 #define CS35L45_REG_DSP1RX8_INPUT           0x00004C5Cu
+#define CS35L45_REG_HVLV_CONFIG             0x00006400u
 #define CS35L45_REG_LDPM_CONFIG             0x00006404u
+#define CS35L45_REG_CLASSH_CONFIG1          0x00006408u
+#define CS35L45_REG_CLASSH_CONFIG2          0x0000640Cu
+#define CS35L45_REG_CLASSH_CONFIG3          0x00006410u
 #define CS35L45_REG_AMP_PCM_CONTROL         0x00007000u
+#define CS35L45_REG_AMP_PCM_HPF_TST         0x00007004u
 #define CS35L45_REG_IRQ1_STATUS             0x0000E004u
 #define CS35L45_REG_IRQ1_EINT_2             0x0000E014u
+#define CS35L45_REG_GPIO1_CTRL1             0x0000F008u
+#define CS35L45_REG_GPIO2_CTRL1             0x0000F00Cu
+#define CS35L45_REG_GPIO3_CTRL1             0x0000F010u
 #define CS35L45_REG_DSP_MBOX_2              0x00011004u
 #define CS35L45_REG_DSP_VIRT1_MBOX_1        0x00011020u
+#define CS35L45_REG_STREAM_ARB_MSTR1        0x02BC5000u
+#define CS35L45_REG_STREAM_ARB_TX1          0x02BC5200u
 
-#define CS35L45_BLOCK_ENABLES_DSP_ON        0x00003323u /* IMON|VMON|BSTMON|BATTMON|BST=2|TEMP|AMP */
-#define CS35L45_BLOCK_ENABLES_DSP_OFF       0x00003322u /* Clear AMP_EN */
-#define CS35L45_BLOCK_ENABLES2_ASP_EN       0x00000010u /* ASP_EN */
+/* Verified directly from stock xring_audio_hw_third.ko cs35l45_dapm_widgets:
+ *   0x2018 BLOCK_ENABLES:  b13=IMON, b12=VMON, b9=BSTMON, b8=BATTMON, b5:4=BST(2), b1=NFR(MUST be 0!), b0=AMP
+ *   0x201C BLOCK_ENABLES2: b27=ASP_EN(0x08000000!), b26=BoostErrata(0x04000000), b13=BBPE_EN(0x2000), b4=def(0x10) */
+#define CS35L45_BLOCK_ENABLES_DSP_ON        0x00003321u /* IMON|VMON|BSTMON|BATTMON|BST=2|AMP, NFR(b1)=0! */
+#define CS35L45_BLOCK_ENABLES_DSP_OFF       0x00003320u /* Clear AMP_EN, keep BST/monitors, NFR=0 */
+#define CS35L45_BLOCK_ENABLES2_DSP_ON       0x0C002010u /* ASP_EN(b27) | b26 | BBPE_EN(b13) | b4 */
+#define CS35L45_BLOCK_ENABLES2_IDLE         0x04000010u /* ASP_EN=0 (matches live Android TUL_0-0030.txt idle) */
 #define CS35L45_AMP_PCM_MUTE_4MS            0x001044CFu /* HPF(b20) + 4ms stock ramp(4<<12) + 0x4CF MUTE */
 #define CS35L45_AMP_PCM_0DB_4MS             0x00104000u /* HPF(b20) + 4ms stock ramp(4<<12) + 0x000 0.0 dB */
 #define CS35L45_AMP_PCM_MUTE_15MS           CS35L45_AMP_PCM_MUTE_4MS
@@ -163,6 +191,19 @@ extern "C" {
 #define CS35L45_MBOX_CMD_PAUSE              1u
 #define CS35L45_MBOX_CMD_RESUME             2u
 #define CS35L45_ALG_CSPL                    0x000000CDu
+#define CS35L45_CSPL_CMD_LOAD_DELTA         8u          /* Exact cs35l45_apply_delta_tuning() CSPL_COMMAND=8 */
+#define CS35L45_CSPL_XM_COMMAND             0x01u
+#define CS35L45_CSPL_XM_STATE               0x02u
+#define CS35L45_CSPL_XM_CAL_R               0x07u
+#define CS35L45_CSPL_XM_CAL_AMBIENT         0x08u
+#define CS35L45_CSPL_XM_CAL_STATUS          0x09u
+#define CS35L45_CSPL_XM_CAL_CHECKSUM        0x0Au
+#define CS35L45_CSPL_XM_EXT_BST_CTRL_EN     0x78u
+#define CS35L45_CSPL_XM_EXT_VBST_THLD       0x7Du
+#define CS35L45_CSPL_XM_EXT_AUDIO_PEAK_THD  0x7Eu
+#define CS35L45_CSPL_XM_EXT_UVP_THLD        0x8Du
+#define CS35L45_CSPL_XM_EXT_OVP_THLD        0x8Eu
+#define CS35L45_CSPL_XM_EXT_BST_CTRL_ACT    0x91u
 
 #define O1HALO_MAX_ALGS                     48u
 #define O1HALO_I2C_BURST_MAX                60u /* LCM(4, 12, 20): never splits 24b XM/YM or 40b PM words! */
@@ -533,42 +574,103 @@ static inline void o1halo_cs35l45_apply_patches_and_tdm(const O1AudOps *ops, con
         { 0x00000040u, 0x00000000u }, { 0x00000044u, 0x00000000u },
         { CS35L45_REG_BOOST_CCM_CFG, 0xF0000003u },
         { CS35L45_REG_BOOST_DCM_CFG, 0x08710220u },
-        { CS35L45_REG_ERROR_RELEASE, 0x00200000u },
+        { CS35L45_REG_ERROR_RELEASE, 0x02200000u }, /* Exact TUL_0-0030.txt */
     };
     for (uint32_t i = 0u; i < 19u; ++i) {
         (void)o1aud_pa_wr32(ops, st, b, a, p1[i].reg, p1[i].val);
     }
+
+    /* 1b. Exact cs35l45_initialize() (xring_audio_hw_third.ko 0x49870..0x49908):
+     *     clear bit 0 of STREAM_ARB_TX1 / MSTR1 / CCM_CORE_CONTROL, then apply
+     *     mandatory 17-reg cs35l45_Boost_errata_patch (.rodata+0x24020) incl.
+     *     CLASSH_CONFIG3 (0x6410) toggle pulse & BOOST_RAMP_CFG (0x3814=0xFF)! */
+    {
+        uint32_t tmp = 0u;
+        if (o1aud_pa_rd32(ops, st, b, a, CS35L45_REG_STREAM_ARB_TX1, &tmp) == O1AUD_OK)
+            (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_STREAM_ARB_TX1, tmp & ~1u);
+        if (o1aud_pa_rd32(ops, st, b, a, CS35L45_REG_STREAM_ARB_MSTR1, &tmp) == O1AUD_OK)
+            (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_STREAM_ARB_MSTR1, tmp & ~1u);
+        if (o1aud_pa_rd32(ops, st, b, a, O1HALO_REG_CCM_CORE_CONTROL, &tmp) == O1AUD_OK)
+            (void)o1aud_pa_wr32(ops, st, b, a, O1HALO_REG_CCM_CORE_CONTROL, (tmp | O1HALO_CCM_PM_REMAP) & ~1u);
+    }
+    static const struct { uint32_t reg, val; } p_bst[17] = {
+        { 0x00000040u, 0x00000055u }, { 0x00000040u, 0x000000AAu },
+        { 0x00000044u, 0x00000055u }, { 0x00000044u, 0x000000AAu },
+        { CS35L45_REG_BLOCK_ENABLES2, 0x0C000010u }, /* ASP_EN(b27) | b26 | b4 */
+        { CS35L45_REG_TEMP_WARN_THLD, 0x00000000u },
+        { CS35L45_REG_CLASSH_CONFIG1, 0x02000B04u },
+        { CS35L45_REG_CLASSH_CONFIG2, 0x000416D2u },
+        { CS35L45_REG_CLASSH_CONFIG3, 0x801C017Au }, /* Mandatory toggle pulse: 1 -> 0 -> 1 */
+        { CS35L45_REG_CLASSH_CONFIG3, 0x001C017Au },
+        { CS35L45_REG_CLASSH_CONFIG3, 0x801C017Au },
+        { CS35L45_REG_HVLV_CONFIG,    0x00520017u },
+        { CS35L45_REG_BOOST_RAMP_CFG, 0x000000FFu },
+        { CS35L45_REG_GPIO3,          0x00100005u },
+        { CS35L45_REG_GPIO3_CTRL1,    0x40000001u },
+        { 0x00000040u, 0x00000000u }, { 0x00000044u, 0x00000000u },
+    };
+    for (uint32_t i = 0u; i < 17u; ++i) {
+        (void)o1aud_pa_wr32(ops, st, b, a, p_bst[i].reg, p_bst[i].val);
+    }
+
+    /* Clear AMP_PCM_HPF_TST (0x7004) = 0 for 48 kHz under test keys (exact cs35l45_dai_hw_params) */
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00000040u, 0x00000055u);
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00000040u, 0x000000AAu);
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00000044u, 0x00000055u);
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00000044u, 0x000000AAu);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_AMP_PCM_HPF_TST, 0x00000000u);
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00000040u, 0x00000000u);
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00000044u, 0x00000000u);
+
     /* 2. Upstream cs35l45_fs_errata_patch[] (16 regs: RX1..8 + TX1..8 rate = 1) */
     for (uint32_t i = 0u; i < 8u; ++i) {
         (void)o1aud_pa_wr32(ops, st, b, a, 0x02B80080u + i * 8u, 0x00000001u);
         (void)o1aud_pa_wr32(ops, st, b, a, 0x02B80280u + i * 8u, 0x00000001u);
     }
-    /* 3. jinghu live_fdt.dts Audio BPE (0x6064..0x6084) + Boost BPE (0x3C00..0x3C20) exact config */
+    /* 3. jinghu live Android TUL_0-0030.txt + live_fdt.dts: GPIO pads, SYNC, HVLV_MODE=3, Boost & BPE */
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_SYNC_GPIO1,          0x00000007u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_INTB_GPIO2_MCLK_REF, 0x00200005u); /* gpio2-src-sel=2 */
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_GPIO3,               0x00100005u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_GPIO1_CTRL1,         0x81000001u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_GPIO2_CTRL1,         0x81000001u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_GPIO3_CTRL1,         0x40000001u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_SYNC_TX_RX_ENABLES,  0x000F0200u); /* cs35l45_dsp_boot_put! */
+    (void)o1aud_pa_wr32(ops, st, b, a, 0x00003800u /* BOOST_VOLTAGE_CFG */, 0x000001BEu);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_AMP_ERR_VOL_SEL,     0x00000001u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_HVLV_CONFIG,         0x00520017u); /* HVLV_MODE=3 (cs35l45_amplifier_mode_put!) */
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BPE_INST_THLD,          0x5A46321Eu);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BPE_INST_ATTN,          0x060C1218u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BPE_INST_ATK_RATE,      0x06060606u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BPE_INST_HOLD_TIME,     0x02020202u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BPE_INST_RLS_RATE,      0x05050505u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_THLD,      0x5A46281Eu);
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_ILIM,      0x140C0400u);
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_SS_ILIM,   0x08040000u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_ILIM,      0x1C140C04u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_SS_ILIM,   0x1C080400u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_ATK_RATE,  0x06060300u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_HOLD_TIME, 0x02020202u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_INST_RLS_RATE,  0x06060606u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_MISC_CONFIG,    0x00000600u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_IL_LIM_THLD,    0x0006021Cu);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BST_BPE_IL_LIM_DLY,     0x0000040Cu);
 
-    /* 4. TDM7 4ch 32-bit DSP_A 48 kHz (BCLK = 6.144 MHz -> freq_id 0x28) */
+    /* 4. TDM7 4ch 32-bit DSP_A 48 kHz 16-bit WL (aligned with ADSP 16-bit stream/DAI, BCLK = 6.144 MHz -> 0x28) */
     uint32_t pll_freq = (CS35L43_PLL_CFG_6144K << 5);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_REFCLK_INPUT, (1u << 11) | pll_freq);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_REFCLK_INPUT, pll_freq);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_REFCLK_INPUT, pll_freq | (1u << 4));
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_GLOBAL_SAMPLE_RATE, 0x00000003u); /* 48 kHz */
 
+    uint32_t rx1 = (uint32_t)(pa->tdm_slot & 7u);
+    uint32_t rx2 = (rx1 + 4u) & 7u;
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_CONTROL1, 0x00000028u); /* 6.144 MHz BCLK */
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_CONTROL2, (32u << 24) | (32u << 16) | (0u << 8));
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_CONTROL3, 0x00000003u); /* SDOUT HiZ */
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_DATA_CONTROL5, 16u);    /* 16-bit WL */
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_FRAME_CONTROL5, (uint32_t)(pa->tdm_slot & 7u));
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_ENABLES1, 0x00010000u); /* ASP_RX1_EN */
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_FRAME_CONTROL1, 0x03000000u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_FRAME_CONTROL2, 0x00000004u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_DATA_CONTROL1, 16u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_DATA_CONTROL5, 16u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_FRAME_CONTROL5, (rx2 << 8) | rx1);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_ASP_ENABLES1, 0x00030000u); /* ASP_RX1_EN | ASP_RX2_EN */
 
     /* 5. DSP1 RX1..8 protection feedback muxes (exact match to stock audio_route_config.xml: RX2 = ASP_RX2!) */
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_DSP1RX1_INPUT, 0x08u); /* ASP_RX1 */
@@ -584,6 +686,7 @@ static inline void o1halo_cs35l45_apply_patches_and_tdm(const O1AudOps *ops, con
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_DACPCM1_INPUT, 0x00u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_AMP_PCM_CONTROL, CS35L45_AMP_PCM_MUTE_15MS);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_AMP_GAIN, 0x00000000u);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_BLOCK_ENABLES2, CS35L45_BLOCK_ENABLES2_IDLE);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_BLOCK_ENABLES, 0x00000000u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_GLOBAL_ENABLES, 0x00000000u);
 }
@@ -638,6 +741,11 @@ static inline O1AudStatus o1halo_boot_one_pa(
     }
 
     /* 2. Stop Halo core, enable DSP memory retention (MEM_RDY), unlock MPU */
+    if (is_l45) {
+        /* Exact cs35l45_dsp_loader_ev() (0x4b1fc): assert PLL_FORCE_EN (BIT 16) during DSP FW load */
+        (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_REFCLK_INPUT,
+                            (1u << 16) | (CS35L43_PLL_CFG_6144K << 5) | (1u << 4));
+    }
     o1halo_stop_core(ops, st, b, a);
     O1AudStatus rc = o1aud_pa_wr32(ops, st, b, a, O1HALO_REG_PWRMGT_CTL, O1HALO_PWRMGT_MEM_RDY);
     if (rc != O1AUD_OK) goto fail_closed;
@@ -655,13 +763,13 @@ static inline O1AudStatus o1halo_boot_one_pa(
     if (rc != O1AUD_OK) goto fail_closed;
     info->booted = 1u;
 
-    /* 5. Load per-speaker tuning .bin (+ optional delta-music .bin for CS35L45) */
+    /* 5. Load per-speaker base tuning .bin BEFORE core start (CS35L45 delta-music loads POST-BOOT!) */
     if (bin1 && bin1_len > 0u) {
         rc = o1halo_load_wmdr(ops, st, b, a, bin1, bin1_len, info);
         if (rc != O1AUD_OK) goto fail_closed;
         info->tuned = 1u;
     }
-    if (bin2 && bin2_len > 0u) {
+    if (!is_l45 && bin2 && bin2_len > 0u) {
         rc = o1halo_load_wmdr(ops, st, b, a, bin2, bin2_len, info);
         if (rc != O1AUD_OK) goto fail_closed;
         info->tuned = 2u;
@@ -730,17 +838,41 @@ static inline O1AudStatus o1halo_boot_one_pa(
         pa->bst_ipk_ma  = CS35L43_DSP_PROTECTED_BST_IPK_MA;
         pa->analog_gain = (uint8_t)CS35L43_DSP_PROTECTED_GAIN;
     } else {
-        /* CS35L45: Apply factory ReDC calibration to CSPL (alg 0xCD) + route DACPCM1 = DSP_TX1 (0x32) */
+        /* Clear PLL_FORCE_EN (BIT 16) after CS35L45 DSP boot (exact cs35l45_dsp_loader_ev 0x4b240) */
+        (void)o1aud_pa_wr32(ops, st, b, a, CS35L45_REG_REFCLK_INPUT,
+                            (CS35L43_PLL_CFG_6144K << 5) | (1u << 4));
+        /* CS35L45: Exact wm_halo_apply_calibration() (xring_audio_hw_third.ko 0x4c484) XMEM writes! */
         if (cal_r > 0u) {
-            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x07u, cal_r);      /* CAL_R */
-            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x08u, 24u);        /* CAL_AMBIENT */
-            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x09u, 1u);         /* CAL_STATUS */
-            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x0Au, cal_r + 1u); /* CAL_CHECKSUM */
-            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x0Bu, cal_r);      /* CAL_R_SELECTED */
-            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x0Cu, 1u);         /* CAL_SET_STATUS */
+            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_CAL_STATUS,   1u);
+            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_CAL_CHECKSUM, cal_r + 1u);
+            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_CAL_AMBIENT,  0x00000017u); /* 23 C stock */
+            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_CAL_R,        cal_r);
             info->cal_applied = 1u;
         }
-        (void)o1halo_read_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, 0x02u, &info->cspl_state);
+        /* Mandatory external boost controller DSP params (without these CS35L45 woofers stay unboosted/silent!) */
+        (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_EXT_BST_CTRL_EN,    1u);
+        (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_EXT_VBST_THLD,      0x00000898u);
+        (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_EXT_AUDIO_PEAK_THD, 0x00269A69u);
+        (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_EXT_UVP_THLD,       0x00000000u);
+        (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_EXT_OVP_THLD,       0x00000CE4u);
+
+        /* Exact cs35l45_apply_delta_tuning(): load delta-music.bin AFTER core boot, then CSPL_COMMAND=8 & poll CSPL_STATE==0! */
+        if (bin2 && bin2_len > 0u) {
+            rc = o1halo_load_wmdr(ops, st, b, a, bin2, bin2_len, info);
+            if (rc != O1AUD_OK) goto fail_closed;
+            info->tuned = 2u;
+            (void)o1halo_write_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_COMMAND, CS35L45_CSPL_CMD_LOAD_DELTA);
+            for (uint32_t dt = 0u; dt < 25u; ++dt) {
+                if (ops->delay_us) ops->delay_us(ops->ctx, 2000u);
+                uint32_t cst = 0xFFu;
+                if (o1halo_read_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_STATE, &cst) == O1AUD_OK) {
+                    info->cspl_state = cst;
+                    if (cst == 0u) break;
+                }
+            }
+        } else {
+            (void)o1halo_read_xm_word(ops, st, b, a, info, CS35L45_ALG_CSPL, CS35L45_CSPL_XM_STATE, &info->cspl_state);
+        }
         (void)o1aud_pa_rd32(ops, st, b, a, CS35L45_REG_DSP_MBOX_2, &info->mbox_sts);
         /* ONLY NOW unlock DACPCM1 = DSP_TX1 (0x32) — amp remains MUTED (0x4CF) & GLOBAL_EN=0 until RUN! */
         (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_DACPCM1_INPUT, CS35L45_SRC_DSP_TX1);

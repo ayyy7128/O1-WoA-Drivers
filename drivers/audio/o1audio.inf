@@ -7,7 +7,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = o1audio.cat
-DriverVer   = 12/26/2026,1.0.3.3
+DriverVer   = 12/26/2026,1.0.3.9
 PnpLockdown = 1
 
 [DestinationDirs]
