@@ -19,6 +19,7 @@
 | **USB-C DP Alt-Mode** | `drivers/dp_altmode/` (`o1dp v1.0.0.19` + `o1dpctl`) | `XRNGD101` | ✅ I2C6 共存实机无冲突 | ✅ 4-Lane HBR2 双屏高刷 + 正反插热插拔全通 | ⏳ 待单测 | SC6601A PD / HL5281 / PS5169（`jinghu`）/ ComboPHY TCA（`dijun` 直驱）完整链路，接入 `\BaseNamedObjects\O1I2c6Sync` 与 `o1batt` 零竞态；`v1.0.0.19` 修复 DPTX TU/HBI 与 VINPUT 极性、支持 4 块 512B E-DDC EDID 与 Bridge v2 动态 PLL 切频（实测 HBR2 4L 60/240/270Hz 全通、正反插 300ms 快速热插拔零蓝屏） |
 | **实体按键 (音量/电源)** | `drivers/buttons/` (`o1btn v1.0.0.5` + `o1btnslide`, `jinghu`/`dijun`/`violin`)<br>`drivers/buttons_violin/` (`o1btn v1.0.0.1`, legacy) | `XRNG0B01` | ✅ 音量 + 锁屏 + 滑动关机全通过 | ✅ 同架构支持 | ✅ 已移植 (`O1BTN_TARGET_VIOLIN`) | 基于 XRING SPMI PMIC 的三集合 HID Minidriver（Consumer + System Control + Keyboard，带 `\BaseNamedObjects\O1SpmiFfaSync` 锁）：支持**短按锁屏/唤醒 (`Win+L`)**、**长按 ≥1.2s 调起原生 `SlideToShutDown.exe`**（配套零 CPU 无窗口助手 `o1btnslide.exe`）及音量 +/- / 静音组合键；`v1.0.0.5` 新增 `O1BTN_TARGET_VIOLIN` (`PID 0x0B03`) |
 | **磁吸 POGO 键盘与触控板** | `drivers/pogo_keyboard_violin/` (`o1pogo v1.0.0.8`) | `XRNG8030` | ✅ 已适配（与 `violin` 硬件引脚一致） | — | ✅ 已实机验证 | 小米 Pad 7 Ultra (`jinghu`) 与 Pad 7S Pro (`violin`) 通用官方磁吸键盘 Nanosic WN8030 驱动，支持键盘打字、Fn 媒体键、背光与触控板（需从本机 `/odm/firmware/MCU_Upgrade.bin` 提取为 `o1pogo_fw.bin`） |
+| **重力 / 陀螺仪（自动旋转）** | `drivers/sensor_violin/` (`o1sensor v1.0.0.23` + `o1sensorctl` + `o1sensor_install`) | `ROOT\O1SENSOR` | ⏳ 待单测 | ⏳ 待单测 | ✅ 四向自动旋转已实机验证 | 纯 C 零 WDF HID Sensor Collection Minidriver（3D 加速度计 + 3D 陀螺仪）：直连 `LPIS_IPC_NS` (`0xE1509000`) 与 SensorHub `app_router`，原生兼容 **HyperOS 4.0（4B `u32` ID）与 HyperOS 3.0（16B UUID）双协议**，内置纯整数 IEEE-754 解码（0 SIMD/FP）与 `ORIENTATION_270`→Windows 横屏重力坐标变换，实机验证 0°/90°/180°/270° 四向自动旋转与热更新 0 蓝屏 |
 | **音频链路 (原生 PortCls WaveRT + DSP)** | `drivers/audio/` (`o1audio v1.0.4.1` + `o1audioctl`, `jinghu`/`dijun`)<br>`drivers/audio_violin/` (`o1audio v1.0.1.1` + `o1audioctl`, `violin`) | `XRNG0A01` | ✅ 8 扬声器原生外放实机全通 | ✅ 双扬声器 2× CS35L43 + Halo DSP 实机全通 | ✅ 6 扬声器 WaveRT + Topology 实机全通 | 纯 C 零 WDF 实现 Windows 原生 `portcls.sys` WaveRT 音频栈 + ADSP 邮箱直通：`jinghu` 为 8 颗 Cirrus Halo DSP（4× CS35L43 + 4× CS35L45，需提取 15 个固件/校准文件至 `C:\Windows\O1Drivers\o1audio\fw\`）；`dijun` (`v1.0.4.1`) 实机验证双扬声器 2× CS35L43 + Halo DSP 零欠载并修复破音；`violin` (`v1.0.1.1`) 为 HiFi5 ADSP + TDM7/TDM8 + 6× CS35L43 原生 WaveRT + Topology 驱动（含感知音量曲线、-15 dB 防烧天花板与 D3 休眠自动静音） |
 | **NPU (XRING HPC/VDSP)** | `drivers/npu_hpc/` (`o1npu v1.0.1.1` + `o1npuctl`) | `XRNG0400` | ⚠️ 安全遥测已通（无算力栈） | ⚠️ 安全遥测已通（无算力栈） | ⏳ 待单测 | 设备管理器归类“神经处理器 (`ComputeAccelerator`)”，Stage 1..3 只读遥测 0-SEA 稳定启动；**已知限制：暂未实现 MCDM/推理执行栈** |
 | **PMIC RTC & 温控遥测** | `drivers/rtc_thermal/` (`o1rtctherm` + `o1rtcthermctl`) | `XRNG0C01` | ⏳ 待单测 | ✅ 已实机验证 | ⏳ 待单测 | `dijun` 实机稳定采集温度与 CPU 频率（`36~42°C`）无崩溃，已加固 SPMI 互斥锁 |
@@ -27,7 +28,7 @@
 ## 暂未合入（开发中 / 半成品）模块清单
 
 以下模块虽有离线原型代码，但尚未在实机完成完整功能闭环，暂不随本仓库主分支发布：
-- CPU 调频（`o1cpufreq`）、霍尔传感器（`o1hall`）、自动旋转传感器（`o1sensor`）、Pad 触控笔（`o1pen`）
+- CPU 调频（`o1cpufreq`）、霍尔传感器（`o1hall`）、Pad 触控笔（`o1pen`）
 
 ## 致谢 (Acknowledgements)
 
