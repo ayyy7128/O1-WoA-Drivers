@@ -50,5 +50,5 @@ ServiceBinary  = %12%\o1batt.sys
 [Strings]
 ManufacturerName   = "Xiaomi XRING O1 WOA Project"
 DiskName           = "XRING O1 Battery & PD Driver Disk"
-O1Batt.DeviceDesc  = "Xiaomi Pad 7S Pro (violin) Battery & USB-C PD Controller"
+O1Batt.DeviceDesc  = "Xiaomi XRING O1 Battery & USB-C PD Controller"
 O1Batt.ServiceDesc = "Xiaomi XRING O1 Battery & Fast-Charge Service"
