@@ -64,16 +64,16 @@ def wsl(cmd: str) -> str:
 
 
 def main() -> None:
+    w_here = "/mnt/" + str(HERE.resolve())[0].lower() + str(HERE.resolve())[2:].replace("\\", "/")
+    w_out = "/mnt/" + str(OUT.resolve())[0].lower() + str(OUT.resolve())[2:].replace("\\", "/")
+
     # 1. Host unit tests (WSL gcc)
     out_test = wsl(
-        "gcc -O2 -Wall -Wextra -Werror -I/mnt/d/violin_woa/work/drivers/violin_disp "
-        "/mnt/d/violin_woa/work/drivers/violin_disp/test_disp_host.c -o /tmp/o1disp_host_test "
+        f"gcc -O2 -Wall -Wextra -Werror -I'{w_here}' "
+        f"'{w_here}/test_disp_host.c' -o /tmp/o1disp_host_test "
         "&& /tmp/o1disp_host_test"
     )
     print(out_test.strip())
-
-    w_here = "/mnt/" + str(HERE.resolve())[0].lower() + str(HERE.resolve())[2:].replace("\\", "/")
-    w_out = "/mnt/" + str(OUT.resolve())[0].lower() + str(OUT.resolve())[2:].replace("\\", "/")
 
     # 2. Cross-compile freestanding ARM64 o1disp.sys in WSL
     build_sh = f"""
