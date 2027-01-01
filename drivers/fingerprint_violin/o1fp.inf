@@ -1,0 +1,90 @@
+; XRING O1 Goodix Milan Dubai WBDI Fingerprint Driver + Windows Hello WBF Adapter
+; Target: Xiaomi Pad 7S Pro (violin / O81A, XRING O1, Windows 11 ARM64)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Biometric
+ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769123}
+Provider    = %ProviderName%
+CatalogFile = o1fp.cat
+DriverVer   = 12/31/2026,1.0.0.5
+PnpLockdown = 1
+
+[ClassInstall32]
+AddReg = BiometricClass_RegistryAdd
+
+[BiometricClass_RegistryAdd]
+HKR,,,,%ClassName%
+HKR,,Icon,,"-201"
+HKR,,IconPath,0x00010000,"%systemroot%\system32\SysClass.dll,-201"
+HKR,,Exclusive,0x00010001,1
+
+[DestinationDirs]
+O1Fp.CopyDriver  = 12
+O1Fp.CopyAdapter = 11,WinBioPlugIns
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1fp.sys         = 1,,
+o1fp_adapter.dll = 1,,
+
+[Manufacturer]
+%MfgName% = O1FpModels,NTarm64
+
+[O1FpModels.NTarm64]
+%O1Fp.DeviceDesc% = O1Fp_Install, ROOT\O1FP
+
+[O1Fp_Install.NT]
+CopyFiles = O1Fp.CopyDriver, O1Fp.CopyAdapter
+AddReg    = O1Fp.DatabaseAddReg
+
+[O1Fp.CopyDriver]
+o1fp.sys,,,0x100
+
+[O1Fp.CopyAdapter]
+o1fp_adapter.dll,,,0x100
+
+[O1Fp_Install.NT.HW]
+AddReg = O1Fp.HW.AddReg
+
+[O1Fp.HW.AddReg]
+HKR,,"DeviceCharacteristics",0x00010001,0x00000100
+HKR,,"Exclusive",0x00010001,1
+HKR,WinBio\Configurations,DefaultConfiguration,0x00010001,0
+HKR,WinBio\Configurations\0,SensorMode,0x00010001,1
+HKR,WinBio\Configurations\0,SystemSensor,0x00010001,1
+HKR,WinBio\Configurations\0,AutoWake,0x00010001,0
+HKR,WinBio\Configurations\0,SensorAdapterBinary,0x00000000,"o1fp_adapter.dll"
+HKR,WinBio\Configurations\0,EngineAdapterBinary,0x00000000,"o1fp_adapter.dll"
+HKR,WinBio\Configurations\0,StorageAdapterBinary,0x00000000,"WinBioStorageAdapter.dll"
+HKR,WinBio\Configurations\0,DatabaseId,0x00000000,"7B30B820-A9EA-11E5-B178-0002A5D5C51B"
+
+[O1Fp.DatabaseAddReg]
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",BiometricType,0x00010001,0x00000008
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",Attributes,0x00010001,0x00000001
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",Format,0x00000000,"7B30B820-A9EA-11E5-B178-0002A5D5C51B"
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",InitialSize,0x00010001,0x00000020
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",AutoCreate,0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",AutoName,0x00010001,1
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",FilePath,0x00000000,""
+HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7B30B820-A9EA-11E5-B178-0002A5D5C51B}",ConnectionString,0x00000000,""
+
+[O1Fp_Install.NT.Services]
+AddService = o1fp, 0x00000002, O1Fp.Service
+
+[O1Fp.Service]
+DisplayName    = %O1Fp.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1fp.sys
+
+[Strings]
+ClassName        = "Biometric devices"
+ProviderName     = "XRING O1 WoA"
+MfgName          = "Goodix / XRING O1"
+DiskName         = "XRING O1 Goodix Fingerprint Driver Disk"
+O1Fp.DeviceDesc  = "Goodix Milan Dubai Fingerprint Sensor (XRING O1)"
+O1Fp.ServiceDesc = "XRING O1 Goodix WBDI Biometric Sensor Driver"
