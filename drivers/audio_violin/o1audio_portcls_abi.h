@@ -76,8 +76,20 @@ typedef ULONG_PTR KSPIN_LOCK;
 
 #define POOL_FLAG_NON_PAGED             0x0000000000000040ULL
 #define IO_NO_INCREMENT                 0
+#define FILE_DEVICE_UNKNOWN             0x00000022U
+#define DO_BUFFERED_IO                  0x00000004U
+#define DO_DEVICE_INITIALIZING          0x00000080U
+#define OBJ_CASE_INSENSITIVE            0x00000040U
 #define OBJ_KERNEL_HANDLE               0x00000200U
 #define THREAD_ALL_ACCESS               0x001FFFFFU
+#define FILE_WRITE_DATA                 0x00000002U
+#define FILE_APPEND_DATA                0x00000004U
+#define SYNCHRONIZE                     0x00100000U
+#define FILE_ATTRIBUTE_NORMAL           0x00000080U
+#define FILE_SHARE_READ                 0x00000001U
+#define FILE_OPEN_IF                    0x00000003U
+#define FILE_OVERWRITE_IF               0x00000005U
+#define FILE_SYNCHRONOUS_IO_NONALERT    0x00000020U
 
 typedef struct _GUID {
     uint32_t Data1;
@@ -144,6 +156,12 @@ typedef struct _KEVENT {
 typedef struct _KMUTEX {
     __attribute__((aligned(16))) uint8_t opaque[96];
 } KMUTEX;
+
+typedef struct _GROUP_AFFINITY {
+    ULONG_PTR Mask;
+    USHORT    Group;
+    USHORT    Reserved[3];
+} GROUP_AFFINITY;
 
 typedef struct _MDL {
     struct _MDL *Next;
@@ -220,7 +238,44 @@ typedef struct _DEVICE_OBJECT {
     UCHAR                  _pad[256];
 } DEVICE_OBJECT, *PDEVICE_OBJECT;
 
-typedef struct _IRP IRP, *PIRP;
+typedef struct _IO_STACK_LOCATION {
+    UCHAR MajorFunction, MinorFunction, Flags, Control;
+    ULONG _pad0;
+    union {
+        struct {
+            ULONG OutputBufferLength; ULONG _p1;
+            ULONG InputBufferLength;  ULONG _p2;
+            ULONG IoControlCode;      ULONG _p3;
+            PVOID Type3InputBuffer;
+        } DeviceIoControl;
+        struct { PVOID Arg1, Arg2, Arg3, Arg4; } Others;
+    } Parameters;
+    DEVICE_OBJECT *DeviceObject;
+    PVOID          FileObject;
+    PVOID          CompletionRoutine;
+    PVOID          Context;
+} IO_STACK_LOCATION, *PIO_STACK_LOCATION;
+
+typedef struct _IRP {
+    int16_t Type; uint16_t Size; ULONG _pad0; PVOID MdlAddress; ULONG Flags; ULONG _pad1;
+    union { struct _IRP *MasterIrp; PVOID SystemBuffer; } AssociatedIrp;
+    LIST_ENTRY ThreadListEntry;
+    IO_STATUS_BLOCK IoStatus;
+    char RequestorMode; BOOLEAN PendingReturned; char StackCount, CurrentLocation;
+    BOOLEAN Cancel; UCHAR CancelIrql; char ApcEnvironment; UCHAR AllocationFlags;
+    IO_STATUS_BLOCK *UserIosb; PVOID UserEvent; ULONGLONG Overlay[2];
+    PVOID CancelRoutine; PVOID UserBuffer;
+    union {
+        struct {
+            PVOID DriverContext[4];
+            PVOID Thread;
+            char *AuxiliaryBuffer;
+            LIST_ENTRY ListEntry;
+            IO_STACK_LOCATION *CurrentStackLocation;
+            PVOID OriginalFileObject;
+        } Overlay;
+    } Tail;
+} IRP, *PIRP;
 
 /* DEVICE_DESCRIPTION (wdm.h) */
 typedef enum _INTERFACE_TYPE {
@@ -353,6 +408,8 @@ typedef enum {
 
 #define SPEAKER_FRONT_LEFT                  0x1U
 #define SPEAKER_FRONT_RIGHT                 0x2U
+#define SPEAKER_FRONT_CENTER                0x4U
+#define KSAUDIO_SPEAKER_MONO                SPEAKER_FRONT_CENTER
 #define KSAUDIO_SPEAKER_STEREO              (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT)
 
 #define WAVE_FORMAT_PCM                     0x0001U
@@ -842,6 +899,9 @@ static const GUID O1_KSCATEGORY_AUDIO = {
 static const GUID O1_KSCATEGORY_RENDER = {
     0x65E8773Eu, 0x8F56u, 0x11D0u, { 0xA3u, 0xB9u, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u }
 };
+static const GUID O1_KSCATEGORY_CAPTURE = {
+    0x65E8773Du, 0x8F56u, 0x11D0u, { 0xA3u, 0xB9u, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u }
+};
 static const GUID O1_KSCATEGORY_TOPOLOGY = {
     0xDDA54A40u, 0x1E4Cu, 0x11D1u, { 0xA0u, 0x50u, 0x40u, 0x57u, 0x05u, 0xC1u, 0x00u, 0x00u }
 };
@@ -851,6 +911,9 @@ static const GUID O1_KSCATEGORY_REALTIME = {
 static const GUID O1_KSNODETYPE_SPEAKER = {
     0xDFF21CE1u, 0xF70Fu, 0x11D0u, { 0xB9u, 0x17u, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u }
 };
+static const GUID O1_KSNODETYPE_MICROPHONE = {
+    0xDFF21BE1u, 0xF70Fu, 0x11D0u, { 0xB9u, 0x17u, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u }
+};
 static const GUID O1_KSNODETYPE_VOLUME = {
     0x3A5ACC00u, 0xC557u, 0x11D0u, { 0x8Au, 0x2Bu, 0x00u, 0xA0u, 0xC9u, 0x25u, 0x5Au, 0xC1u }
 };
@@ -859,6 +922,9 @@ static const GUID O1_KSNODETYPE_MUTE = {
 };
 static const GUID O1_KSNODETYPE_DAC = {
     0x507AE360u, 0xC554u, 0x11D0u, { 0x8Au, 0x2Bu, 0x00u, 0xA0u, 0xC9u, 0x25u, 0x5Au, 0xC1u }
+};
+static const GUID O1_KSNODETYPE_ADC = {
+    0x4D837FE0u, 0xC555u, 0x11D0u, { 0x8Au, 0x2Bu, 0x00u, 0xA0u, 0xC9u, 0x25u, 0x5Au, 0xC1u }
 };
 static const GUID O1_KSPROPSETID_Audio = {
     0x45FFAAA0u, 0x6E1Bu, 0x11D0u, { 0xBCu, 0xF2u, 0x44u, 0x45u, 0x53u, 0x54u, 0x00u, 0x00u }
@@ -874,6 +940,12 @@ static const GUID O1_KSAUDFNAME_MASTER_VOLUME = {
 };
 static const GUID O1_KSAUDFNAME_MASTER_MUTE = {
     0x185FEDE4u, 0x9905u, 0x11D1u, { 0x95u, 0xA9u, 0x00u, 0xC0u, 0x4Fu, 0xB9u, 0x25u, 0xD3u }
+};
+static const GUID O1_KSAUDFNAME_MIC_VOLUME = {
+    0x185FEDE5u, 0x9905u, 0x11D1u, { 0x95u, 0xA9u, 0x00u, 0xC0u, 0x4Fu, 0xB9u, 0x25u, 0xD3u }
+};
+static const GUID O1_KSAUDFNAME_MIC_MUTE = {
+    0x185FEDE6u, 0x9905u, 0x11D1u, { 0x95u, 0xA9u, 0x00u, 0xC0u, 0x4Fu, 0xB9u, 0x25u, 0xD3u }
 };
 
 #endif /* O1AUDIO_PORTCLS_ABI_H */

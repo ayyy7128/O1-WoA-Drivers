@@ -1,4 +1,4 @@
-; Xiaomi Pad 7S Pro (violin / XRING O1) Native Windows 11 ARM64 WaveRT + Topology Speaker Driver
+; Xiaomi Pad 7S Pro (violin / XRING O1) Native Windows 11 ARM64 WaveRT + Topology Audio Driver (Speakers + Mic)
 
 [Version]
 Signature   = "$WINDOWS NT$"
@@ -6,7 +6,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = o1audio.cat
-DriverVer   = 12/27/2026,1.0.1.1
+DriverVer   = 12/28/2026,1.0.2.7
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -45,6 +45,7 @@ HKR,Drivers\mixer\wdmaud.drv,Description,,%O1Audio.DeviceDesc%
 [O1Audio_Install.NT.Interfaces]
 AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Wave%,O1Audio.I.Wave
 AddInterface = %KSCATEGORY_RENDER%,%KSNAME_Wave%,O1Audio.I.Wave
+AddInterface = %KSCATEGORY_CAPTURE%,%KSNAME_Wave%,O1Audio.I.Wave
 AddInterface = %KSCATEGORY_REALTIME%,%KSNAME_Wave%,O1Audio.I.Wave
 AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Topology%,O1Audio.I.Topology
 AddInterface = %KSCATEGORY_TOPOLOGY%,%KSNAME_Topology%,O1Audio.I.Topology
@@ -78,14 +79,15 @@ LoadOrderGroup = Extended Base
 ProviderName             = "XRING O1 WoA"
 MfgName                  = "Xiaomi / Cirrus Logic / XRING O1"
 DiskName                 = "Xiaomi Pad 7S Pro Audio Driver Disk"
-O1Audio.DeviceDesc       = "Xiaomi Pad 7S Pro Speakers (6x CS35L43 + HiFi5 ADSP)"
+O1Audio.DeviceDesc       = "Xiaomi Pad 7S Pro Audio (6x CS35L43 + CS47L92 Mic + HiFi5 ADSP)"
 O1Audio.ServiceDesc      = "Xiaomi Pad 7S Pro Native WaveRT Audio Driver"
-O1Audio.Wave.szPname     = "Xiaomi Pad 7S Pro Speakers"
-O1Audio.Topology.szPname = "Xiaomi Pad 7S Pro Speakers Mixer"
+O1Audio.Wave.szPname     = "Xiaomi Pad 7S Pro Audio"
+O1Audio.Topology.szPname = "Xiaomi Pad 7S Pro Audio Mixer"
 
 Proxy.CLSID              = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO         = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER        = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE       = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_TOPOLOGY      = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
 KSCATEGORY_REALTIME      = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
 KSNAME_Wave              = "Wave"

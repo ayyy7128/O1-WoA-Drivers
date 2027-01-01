@@ -118,11 +118,106 @@ static void test_edid_and_blits(void)
     printf("[PASS] violin 12.5\" EDID (264x176mm, O81A) & 32bpp/HDR10 blits verified\n");
 }
 
+static void test_rotated_blits(void)
+{
+    /* Verify WDDM rotation normalization (1..16 including path-independent offsets) */
+    assert(o1d_normalize_rotation(D3DKMDT_VPPR_IDENTITY)  == D3DKMDT_VPPR_IDENTITY);
+    assert(o1d_normalize_rotation(D3DKMDT_VPPR_ROTATE90)  == D3DKMDT_VPPR_ROTATE90);
+    assert(o1d_normalize_rotation(D3DKMDT_VPPR_ROTATE180) == D3DKMDT_VPPR_ROTATE180);
+    assert(o1d_normalize_rotation(D3DKMDT_VPPR_ROTATE270) == D3DKMDT_VPPR_ROTATE270);
+    assert(o1d_normalize_rotation(5U)  == D3DKMDT_VPPR_ROTATE90);  /* IDENTITY_OFFSET90 */
+    assert(o1d_normalize_rotation(6U)  == D3DKMDT_VPPR_ROTATE180); /* ROTATE90_OFFSET90 */
+    assert(o1d_normalize_rotation(16U) == D3DKMDT_VPPR_ROTATE180); /* ROTATE270_OFFSET270 */
+    assert(o1d_normalize_rotation(254U) == D3DKMDT_VPPR_IDENTITY); /* UNPINNED -> safe default */
+
+    /* Physical landscape FB: 24 x 18 (spans > 16x16 tile boundary in both axes!) */
+    const uint32_t FB_W = 24, FB_H = 18;
+    uint32_t fb[24 * 18];
+    uint32_t src_land[24 * 18];
+    uint32_t src_port[18 * 24];
+
+    for (uint32_t y = 0; y < FB_H; ++y)
+        for (uint32_t x = 0; x < FB_W; ++x)
+            src_land[y * FB_W + x] = 0xFF000000U | (y << 8) | x;
+
+    for (uint32_t y = 0; y < FB_W; ++y)
+        for (uint32_t x = 0; x < FB_H; ++x)
+            src_port[y * FB_H + x] = 0xAA000000U | (y << 8) | x;
+
+    /* 1. Identity full frame */
+    o1d_memzero(fb, sizeof(fb));
+    o1d_blit_rect_rotated_32bpp((uint8_t *)fb, FB_W * 4, FB_W, FB_H,
+                                (const uint8_t *)src_land, (int32_t)(FB_W * 4), FB_W, FB_H,
+                                0, 0, (int32_t)FB_W, (int32_t)FB_H,
+                                D3DKMDT_VPPR_IDENTITY, D3DDDIFMT_A8R8G8B8);
+    assert(fb[0] == src_land[0]);
+    assert(fb[(FB_H - 1) * FB_W + (FB_W - 1)] == src_land[(FB_H - 1) * FB_W + (FB_W - 1)]);
+
+    /* 2. Rotate180 full frame + corner verification */
+    o1d_memzero(fb, sizeof(fb));
+    o1d_blit_rect_rotated_32bpp((uint8_t *)fb, FB_W * 4, FB_W, FB_H,
+                                (const uint8_t *)src_land, (int32_t)(FB_W * 4), FB_W, FB_H,
+                                -5, -3, (int32_t)FB_W + 7, (int32_t)FB_H + 9,
+                                D3DKMDT_VPPR_ROTATE180, D3DDDIFMT_A8R8G8B8);
+    for (uint32_t sy = 0; sy < FB_H; ++sy)
+        for (uint32_t sx = 0; sx < FB_W; ++sx)
+            assert(fb[(FB_H - 1 - sy) * FB_W + (FB_W - 1 - sx)] == src_land[sy * FB_W + sx]);
+
+    /* 3. Rotate90 (90 deg CW: portrait 18x24 -> landscape 24x18: dx = FB_W-1-sy, dy = sx) */
+    o1d_memzero(fb, sizeof(fb));
+    o1d_blit_rect_rotated_32bpp((uint8_t *)fb, FB_W * 4, FB_W, FB_H,
+                                (const uint8_t *)src_port, (int32_t)(FB_H * 4), FB_H, FB_W,
+                                0, 0, (int32_t)FB_H, (int32_t)FB_W,
+                                D3DKMDT_VPPR_ROTATE90, D3DDDIFMT_A8R8G8B8);
+    assert(fb[0 * FB_W + (FB_W - 1)] == src_port[0]); /* (0,0) -> top-right */
+    assert(fb[(FB_H - 1) * FB_W + (FB_W - 1)] == src_port[FB_H - 1]); /* (17,0) -> bottom-right */
+    assert(fb[0 * FB_W + 0] == src_port[(FB_W - 1) * FB_H + 0]); /* (0,23) -> top-left */
+    for (uint32_t sy = 0; sy < FB_W; ++sy)
+        for (uint32_t sx = 0; sx < FB_H; ++sx)
+            assert(fb[sx * FB_W + (FB_W - 1 - sy)] == src_port[sy * FB_H + sx]);
+
+    /* 4. Rotate270 (270 deg CW: portrait 18x24 -> landscape 24x18: dx = sy, dy = FB_H-1-sx) */
+    o1d_memzero(fb, sizeof(fb));
+    o1d_blit_rect_rotated_32bpp((uint8_t *)fb, FB_W * 4, FB_W, FB_H,
+                                (const uint8_t *)src_port, (int32_t)(FB_H * 4), FB_H, FB_W,
+                                0, 0, (int32_t)FB_H, (int32_t)FB_W,
+                                D3DKMDT_VPPR_ROTATE270, D3DDDIFMT_A8R8G8B8);
+    assert(fb[(FB_H - 1) * FB_W + 0] == src_port[0]); /* (0,0) -> bottom-left */
+    assert(fb[0 * FB_W + 0] == src_port[FB_H - 1]);   /* (17,0) -> top-left */
+    for (uint32_t sy = 0; sy < FB_W; ++sy)
+        for (uint32_t sx = 0; sx < FB_H; ++sx)
+            assert(fb[(FB_H - 1 - sx) * FB_W + sy] == src_port[sy * FB_H + sx]);
+
+    /* 5. Dirty rect only (Rotate90 sub-rect [2..6, 3..10)) leaves untouched pixels zero */
+    o1d_memzero(fb, sizeof(fb));
+    o1d_blit_rect_rotated_32bpp((uint8_t *)fb, FB_W * 4, FB_W, FB_H,
+                                (const uint8_t *)src_port, (int32_t)(FB_H * 4), FB_H, FB_W,
+                                2, 3, 6, 10,
+                                D3DKMDT_VPPR_ROTATE90, D3DDDIFMT_A8R8G8B8);
+    uint32_t nonzero = 0;
+    for (uint32_t i = 0; i < FB_W * FB_H; ++i) if (fb[i]) nonzero++;
+    assert(nonzero == (6 - 2) * (10 - 3));
+    assert(fb[2 * FB_W + (FB_W - 1 - 3)] == src_port[3 * FB_H + 2]);
+
+    /* 6. HDR10 Rotate270 conversion */
+    uint32_t hdr_p[4] = { (0x3FFU << 0) | (3U << 30), 0, 0, (0x3FFU << 20) | (3U << 30) };
+    uint32_t hdr_fb[4] = { 0, 0, 0, 0 };
+    o1d_blit_rect_rotated_32bpp((uint8_t *)hdr_fb, 8, 2, 2,
+                                (const uint8_t *)hdr_p, 8, 2, 2,
+                                0, 0, 2, 2,
+                                D3DKMDT_VPPR_ROTATE270, D3DDDIFMT_A2B10G10R10);
+    assert(hdr_fb[1 * 2 + 0] == 0xFFFF0000U); /* (0,0) red -> (dx=0, dy=1) */
+    assert(hdr_fb[0 * 2 + 1] == 0xFF0000FFU); /* (1,1) blue -> (dx=1, dy=0) */
+
+    printf("[PASS] WDDM 0/90/180/270 tiled rotation, dirty rects, clamping & HDR10 verified\n");
+}
+
 int main(void)
 {
     test_abi_layouts();
     test_integrated_display2_lcd();
     test_ktz8866a_11bit_backlight();
     test_edid_and_blits();
+    test_rotated_blits();
     return 0;
 }

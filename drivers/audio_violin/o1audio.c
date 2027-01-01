@@ -1,18 +1,16 @@
 /*
  * o1audio.c — Xiaomi Pad 7S Pro (violin / XRING O1) Native Windows 11 ARM64
- *             PortCls WaveRT + Topology Speaker Driver (v1.0.1.0)
+ *             PortCls WaveRT + Topology Audio Driver (v1.0.2.0 — 6x Speakers + Mic Capture)
  *
  * Binds to ACPI\XRNG0A01, registers native Windows audio endpoints via portcls.sys:
- *   - WaveRT subdevice ("Wave"): 48 kHz / 16-bit / Stereo PCM render + event notification
- *   - Topology subdevice ("Topology"): Internal Speaker (KSNODETYPE_SPEAKER) +
- *     Hardware Volume (-64 dB..0 dB mapped to CS35L43 [-79.0 dB..-15.0 dB] anti-burn ceiling) +
- *     Hardware Mute + Jack Description
- *   - IAdapterPowerManagement: unconditionally mutes all 6x CS35L43 on D3/sleep/shutdown
- *
- * Audio Hardware Path (live-verified on violin):
- *   - HiFi5 ADSP (0x41680000 -> 0x47D80000, VoteMng M1 ch2, PERI_IPC1_NS ch5)
- *   - Shared DDR PCM ring at 0x49290000 (MmWriteCombined, 8 x 3840 B = 20 ms periods)
- *   - TDM7/TDM8 (I2S7/I2S8 on LPIS_IOM func 2) -> 6x Cirrus Logic CS35L43 on I2C0/I2C1
+ *   - WaveRT subdevice ("Wave"):
+ *       * Render Pin 0: 48 kHz / 16-bit / Stereo PCM -> HiFi5 ADSP TDM7/TDM8 -> 6x CS35L43
+ *       * Capture Pin 2: 48 kHz / 16/24/32-bit / Mono & Stereo PCM <- HiFi5 ADSP TDM9_TX <- CS47L92
+ *   - Topology subdevice ("Topology"):
+ *       * Internal Speaker (KSNODETYPE_SPEAKER) + HW Volume (-45..0 dB -> CS35L43 anti-burn ceiling) + Mute
+ *       * Internal Microphone (KSNODETYPE_MICROPHONE) + Mic Volume (-32..+20 dB) + Mic Mute
+ *   - IAdapterPowerManagement: unconditionally mutes 6x CS35L43 & stops capture on D3/sleep/shutdown
+ *   - Sideband Control Device (\Device\O1AudioViolin): probe/boot/ping/mute/log/mic-status/mic-record
  *
  * Pure freestanding C11, -mgeneral-regs-only, 0 SIMD/FP instructions.
  */
@@ -30,7 +28,13 @@
 __declspec(dllimport) PVOID    ExAllocatePool2(ULONGLONG Flags, SIZE_T NumberOfBytes, ULONG Tag);
 __declspec(dllimport) void     ExFreePoolWithTag(PVOID P, ULONG Tag);
 __declspec(dllimport) ULONG    ExSetTimerResolution(ULONG DesiredTime, BOOLEAN SetResolution);
+__declspec(dllimport) NTSTATUS IoCreateDevice(PDRIVER_OBJECT Drv, ULONG ExtSz, PUNICODE_STRING Name,
+                                              ULONG Type, ULONG Chars, BOOLEAN Excl, PDEVICE_OBJECT *Dev);
+__declspec(dllimport) NTSTATUS IoCreateSymbolicLink(PUNICODE_STRING SymLink, PUNICODE_STRING DevName);
 __declspec(dllimport) KEVENT  *IoCreateSynchronizationEvent(PUNICODE_STRING EventName, HANDLE *EventHandle);
+__declspec(dllimport) void     IoDeleteDevice(PDEVICE_OBJECT Dev);
+__declspec(dllimport) NTSTATUS IoDeleteSymbolicLink(PUNICODE_STRING SymLink);
+__declspec(dllimport) void     IofCompleteRequest(PIRP Irp, char PriorityBoost);
 __declspec(dllimport) KIRQL    KeAcquireSpinLockRaiseToDpc(KSPIN_LOCK *SpinLock);
 __declspec(dllimport) NTSTATUS KeDelayExecutionThread(char WaitMode, BOOLEAN Alertable, LARGE_INTEGER *Interval);
 __declspec(dllimport) void     KeInitializeEvent(KEVENT *Event, ULONG Type, BOOLEAN State);
@@ -39,7 +43,9 @@ __declspec(dllimport) void     KeInitializeSpinLock(KSPIN_LOCK *SpinLock);
 __declspec(dllimport) LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *PerformanceFrequency);
 __declspec(dllimport) LONG     KeReleaseMutex(KMUTEX *Mutex, BOOLEAN Wait);
 __declspec(dllimport) void     KeReleaseSpinLock(KSPIN_LOCK *SpinLock, KIRQL NewIrql);
+__declspec(dllimport) void     KeRevertToUserGroupAffinityThread(GROUP_AFFINITY *Prev);
 __declspec(dllimport) LONG     KeSetEvent(KEVENT *Event, LONG Increment, BOOLEAN Wait);
+__declspec(dllimport) void     KeSetSystemGroupAffinityThread(GROUP_AFFINITY *Affinity, GROUP_AFFINITY *Prev);
 __declspec(dllimport) void     KeStallExecutionProcessor(ULONG Microseconds);
 __declspec(dllimport) NTSTATUS KeWaitForSingleObject(PVOID Object, ULONG WaitReason, char WaitMode,
                                                      BOOLEAN Alertable, LARGE_INTEGER *Timeout);
@@ -56,8 +62,17 @@ __declspec(dllimport) NTSTATUS PsCreateSystemThread(HANDLE *ThreadHandle, ULONG 
 __declspec(dllimport) NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 __declspec(dllimport) void     RtlInitUnicodeString(PUNICODE_STRING DestinationString, const WCHAR *SourceString);
 __declspec(dllimport) NTSTATUS ZwClose(HANDLE Handle);
+__declspec(dllimport) NTSTATUS ZwCreateFile(HANDLE *FileHandle, ACCESS_MASK DesiredAccess,
+                                            POBJECT_ATTRIBUTES ObjectAttributes, IO_STATUS_BLOCK *IoStatusBlock,
+                                            LARGE_INTEGER *AllocationSize, ULONG FileAttributes,
+                                            ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions,
+                                            PVOID EaBuffer, ULONG EaLength);
+__declspec(dllimport) NTSTATUS ZwWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
+                                           IO_STATUS_BLOCK *IoStatusBlock, PVOID Buffer, ULONG Length,
+                                           LARGE_INTEGER *ByteOffset, ULONG *Key);
 
 #define O1A_POOL_TAG 0x41314F56U /* 'VO1A' */
+#define O1A_LOG_SIZE 4096U
 
 /* =========================================================================
  * Freestanding Memory & Atomic Helpers (0 SIMD/FP)
@@ -166,6 +181,11 @@ static inline void v_wr32(const O1V_MMIO *m, uint32_t off, uint32_t val) {
 #define O1A_VOL_STEP_DB_FIXED   (16384)       /*   0.25 dB fine step */
 #define O1A_VOL_DEFAULT_FIXED   (-12 * 65536) /* -12.0 dB -> -21.0 dB on CS35L43 */
 
+#define O1A_MIC_VOL_MIN_FIXED   (-32 * 65536) /* -32.0 dB */
+#define O1A_MIC_VOL_MAX_FIXED   (20 * 65536)  /* +20.0 dB */
+#define O1A_MIC_VOL_STEP_FIXED  (32768)       /*   0.5 dB step (matches Madera ADC digital vol) */
+#define O1A_MIC_VOL_DEFAULT     (0)           /*   0.0 dB */
+
 #define O1A_MAX_NOTIF_EVENTS    8U
 
 typedef struct _O1AUDIO_ADAPTER O1AUDIO_ADAPTER;
@@ -196,6 +216,10 @@ struct _O1WAVE_STREAM {
     volatile LONG       refCount;
     O1AUDIO_ADAPTER    *adapter;
     PPORTWAVERTSTREAM   portStream;
+    int                 isCapture;
+    ULONG               channels;
+    ULONG               bitsPerSample;
+    ULONG               blockAlign;
 
     PMDL                mdl;
     uint8_t            *waveVa;
@@ -221,6 +245,7 @@ struct _O1WAVE_STREAM {
     uint8_t             adspStage[O1A_ADSP_PERIOD_BYTES];
     ULONG               adspStageFill;
     uint32_t            adspWrPeriods;
+    uint32_t            capRdPeriods;
 };
 
 struct _O1AUDIO_ADAPTER {
@@ -232,15 +257,35 @@ struct _O1AUDIO_ADAPTER {
     int                 ampsPowered;
     volatile LONG       faultTripped;
 
+    /* CS47L92 Mic & ADSP Capture state */
+    int                 micProbed;
+    int                 micReady;
+    int                 micActive;
+    int                 capStreaming;
+    uint16_t            micDevId;
+    uint16_t            micBootRaw;
+    uint32_t            i2c2ClkOk;
+    uint32_t            i2c2CompType;
+    int32_t             ffaPin227Rc;
+    int32_t             ffaPin228Rc;
+    int32_t             micLastErr;
+    uint16_t            ffaHostId;
+    uint32_t            capPeriodsRx;
+    uint32_t            capPeakAbs;
+    uint32_t            capRms;
+
     O1V_MMIO            blks[O1V_BLK_COUNT];
     O1V_MMIO            perirIoc;
     O1V_MMIO            gpioPeri;
     O1V_MMIO            i2c0;
     O1V_MMIO            i2c1;
+    O1V_MMIO            i2c2;
     uint32_t            lastAbrtSrc;
 
     volatile uint8_t   *adspDdrVa;
     uint32_t            adspDdrPa;
+    volatile uint8_t   *adspCapDdrVa;
+    uint32_t            adspCapDdrPa;
 
     HANDLE              spmiSyncHandle;
     KEVENT             *spmiSyncEvent;
@@ -250,17 +295,82 @@ struct _O1AUDIO_ADAPTER {
     volatile LONG       winVolFixed[2];
     volatile LONG       muted;
     volatile LONG       volDirty;
+    volatile LONG       micVolFixed[2];
+    volatile LONG       micMuted;
+    volatile LONG       micVolDirty;
 
     /* Embedded subdevice objects */
     O1MINIPORT_WAVE     miniWave;
     O1MINIPORT_TOPO     miniTopo;
     O1POWER_MGMT        powerMgmt;
     O1WAVE_STREAM      *activeStream;
+    O1WAVE_STREAM      *activeCaptureStream;
+
+    /* Ring log for diagnostics & C:\Windows\O1Drivers\o1audio.log */
+    uint32_t            logLen;
+    char                logBuf[O1A_LOG_SIZE];
 };
 
 static O1AUDIO_ADAPTER  g_adapter;
-static PDRIVER_DISPATCH g_origPnpDispatch = NULL;
+static PDEVICE_OBJECT   g_controlDo            = NULL;
+static PDRIVER_DISPATCH g_origCreateDispatch   = NULL;
+static PDRIVER_DISPATCH g_origCloseDispatch    = NULL;
+static PDRIVER_DISPATCH g_origIoctlDispatch    = NULL;
+static PDRIVER_DISPATCH g_origPnpDispatch      = NULL;
 static PDRIVER_DISPATCH g_origShutdownDispatch = NULL;
+
+/* =========================================================================
+ * Diagnostic Ring Logger + Best-Effort C:\Windows\O1Drivers\o1audio.log
+ * ========================================================================= */
+
+static void v_log_ch(O1AUDIO_ADAPTER *e, char c) {
+    if (e->logLen + 1u < O1A_LOG_SIZE) {
+        e->logBuf[e->logLen++] = c;
+        e->logBuf[e->logLen] = '\0';
+    }
+}
+
+static void v_log_str(O1AUDIO_ADAPTER *e, const char *s) {
+    while (*s) v_log_ch(e, *s++);
+}
+
+static void v_log_hex(O1AUDIO_ADAPTER *e, uint32_t v, unsigned digits) {
+    static const char hx[] = "0123456789ABCDEF";
+    for (unsigned i = digits; i > 0u; --i) {
+        v_log_ch(e, hx[(v >> ((i - 1u) * 4u)) & 0xFu]);
+    }
+}
+
+static void v_log_dec(O1AUDIO_ADAPTER *e, int32_t v) {
+    char tmp[16];
+    unsigned n = 0u;
+    uint32_t u = (v < 0) ? (uint32_t)(-v) : (uint32_t)v;
+    if (v < 0) v_log_ch(e, '-');
+    if (u == 0u) { v_log_ch(e, '0'); return; }
+    while (u > 0u && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (u % 10u)); u /= 10u; }
+    while (n > 0u) v_log_ch(e, tmp[--n]);
+}
+
+static void v_log_flush_file(O1AUDIO_ADAPTER *e) {
+    if (!e || e->logLen == 0u) return;
+    UNICODE_STRING path;
+    RtlInitUnicodeString(&path, L"\\??\\C:\\Windows\\O1Drivers\\o1audio.log");
+    OBJECT_ATTRIBUTES oa;
+    v_memzero(&oa, sizeof(oa));
+    oa.Length = sizeof(oa);
+    oa.ObjectName = &path;
+    oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE;
+    HANDLE fh = NULL;
+    IO_STATUS_BLOCK iosb;
+    v_memzero(&iosb, sizeof(iosb));
+    NTSTATUS st = ZwCreateFile(&fh, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OVERWRITE_IF,
+                               FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0u);
+    if (NT_SUCCESS(st) && fh) {
+        (void)ZwWriteFile(fh, NULL, NULL, NULL, &iosb, e->logBuf, e->logLen, NULL, NULL);
+        (void)ZwClose(fh);
+    }
+}
 
 /* Map Windows 1/65536 dB [-64 dB..0 dB] to CS35L43 eighth-dB [-632..-120],
  * strictly clamped to hard anti-burn ceiling CS35L43_DIG_VOL_SAFE_MAX_8DB (-15.0 dB). */
@@ -434,6 +544,94 @@ static int cb_i2c_wr32_be(void *ctx, uint8_t bus, uint8_t addr7, uint32_t reg32,
     return dw_i2c_xfer_raw(e, b, addr7, tx, 8u, NULL, 0u);
 }
 
+/* CS47L92 (Madera) on dw_i2c2: 32-bit BE reg addr (4 B) + 16-bit BE data (2 B) */
+static int cb_i2c_rd16_be32(void *ctx, uint8_t bus, uint8_t addr7, uint32_t reg32, uint16_t *out) {
+    O1AUDIO_ADAPTER *e = (O1AUDIO_ADAPTER *)ctx;
+    if (!out || bus != 2u || !o1v_i2c_allowed(bus, addr7)) return -1;
+    uint8_t tx[4] = {
+        (uint8_t)(reg32 >> 24), (uint8_t)(reg32 >> 16),
+        (uint8_t)(reg32 >> 8),  (uint8_t)(reg32)
+    };
+    uint8_t rx[2] = { 0, 0 };
+    int rc = dw_i2c_xfer_raw(e, &e->i2c2, addr7, tx, 4u, rx, 2u);
+    if (rc == 0) {
+        *out = (uint16_t)(((uint16_t)rx[0] << 8) | (uint16_t)rx[1]);
+    }
+    return rc;
+}
+
+static int cb_i2c_wr16_be32(void *ctx, uint8_t bus, uint8_t addr7, uint32_t reg32, uint16_t val) {
+    O1AUDIO_ADAPTER *e = (O1AUDIO_ADAPTER *)ctx;
+    if (bus != 2u || !o1v_i2c_allowed(bus, addr7)) return -1;
+    uint8_t tx[6] = {
+        (uint8_t)(reg32 >> 24), (uint8_t)(reg32 >> 16),
+        (uint8_t)(reg32 >> 8),  (uint8_t)(reg32),
+        (uint8_t)(val >> 8),    (uint8_t)(val)
+    };
+    return dw_i2c_xfer_raw(e, &e->i2c2, addr7, tx, 6u, NULL, 0u);
+}
+
+/* xsp1 (0x8001) FF-A SMC helper — exact proven sequence from o1tee.c, CPU0-pinned under O1SpmiFfaSync */
+static void v_ffa_smc_raw(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
+                          uint64_t out[8])
+{
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uint64_t x5 __asm__("x5") = a5;
+    register uint64_t x6 __asm__("x6") = a6;
+    register uint64_t x7 __asm__("x7") = a7;
+    __asm__ volatile("smc #0"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+                       "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                     :: "memory");
+    out[0] = x0; out[1] = x1; out[2] = x2; out[3] = x3;
+    out[4] = x4; out[5] = x5; out[6] = x6; out[7] = x7;
+}
+
+static void v_spmi_lock(O1AUDIO_ADAPTER *e);
+static void v_spmi_unlock(O1AUDIO_ADAPTER *e);
+
+static int cb_ffa_pinmux_set(void *ctx, uint32_t pad, uint32_t func) {
+    O1AUDIO_ADAPTER *e = (O1AUDIO_ADAPTER *)ctx;
+    uint64_t out[8];
+    GROUP_AFFINITY ga, prev;
+    v_memzero(&ga, sizeof(ga));
+    v_memzero(&prev, sizeof(prev));
+    ga.Mask = 1ULL; /* CPU0 */
+    ga.Group = 0u;
+
+    v_spmi_lock(e);
+    KeSetSystemGroupAffinityThread(&ga, &prev);
+
+    if (e->ffaHostId == 0u) {
+        v_ffa_smc_raw(O1V_FFA_VERSION_32, 0x00010001ULL, 0, 0, 0, 0, 0, 0, out);
+        v_ffa_smc_raw(O1V_FFA_ID_GET_32, 0, 0, 0, 0, 0, 0, 0, out);
+        if ((uint32_t)out[0] == (uint32_t)O1V_FFA_SUCCESS_32) {
+            e->ffaHostId = (uint16_t)(out[2] & 0xFFFFu);
+        }
+    }
+
+    uint64_t route = ((uint64_t)e->ffaHostId << 16) | (uint64_t)O1V_FFA_XSP1_ID;
+    v_ffa_smc_raw(O1V_FFA_DIRECT_REQ_64, route, 0,
+                  O1V_FFA_FID_IOC_FUNC_SET, (uint64_t)pad, (uint64_t)func, 0, 0, out);
+    for (unsigned i = 0; i < 64u && (uint32_t)out[0] == (uint32_t)O1V_FFA_INTERRUPT_32; ++i) {
+        uint64_t run_arg = out[1] ? out[1] : ((uint64_t)O1V_FFA_XSP1_ID << 16);
+        v_ffa_smc_raw(O1V_FFA_RUN_32, run_arg, 0, 0, 0, 0, 0, 0, out);
+    }
+
+    KeRevertToUserGroupAffinityThread(&prev);
+    v_spmi_unlock(e);
+
+    if (out[0] != O1V_FFA_DIRECT_RESP_64) {
+        return (out[0] == O1V_FFA_ERROR_32) ? (int)(int32_t)out[2] : -100;
+    }
+    return (int)(int32_t)out[3];
+}
+
 static int v_enable_i2c_clk(O1AUDIO_ADAPTER *e, uint32_t bit) {
     uint32_t mask = 1u << bit;
     O1V_MMIO *crg = &e->blks[O1V_BLK_PERI_CRG];
@@ -557,6 +755,69 @@ static void v_hw_bringup_locked(O1AUDIO_ADAPTER *e) {
 
     (void)o1v_ipc_rx_drain(&e->ops, NULL);
     e->hwReady = (a0 == 1u || a0 == 2u) ? 1 : 0;
+
+    /* 6. Resilient CS47L92 Internal Mic bringup (dw_i2c2 @ 0x1A, MCLK1, I2S9/TDM9).
+     * Never breaks speaker playback if CS47L92 fails to respond. */
+    e->micProbed = 0;
+    e->micReady  = 0;
+    e->micActive = 0;
+    e->micLastErr = 0;
+    if (e->i2c2.va) {
+        e->i2c2ClkOk = (uint32_t)v_enable_i2c_clk(e, 2u);
+        e->i2c2CompType = v_rd32(&e->i2c2, 0xFCu);
+        /* PRJ-060 SAFE: PAD_GPIO_227/228 (>= 0x800) strictly via xsp1 FF-A */
+        e->ffaPin227Rc = cb_ffa_pinmux_set(e, O1V_PAD_I2C2_SCL, 1u);
+        e->ffaPin228Rc = cb_ffa_pinmux_set(e, O1V_PAD_I2C2_SDA, 1u);
+        /* PRJ-060 SAFE (< 0x800): PAD_GPIO_081 -> GPIO (CS47L92 RESET) */
+        uint32_t g81 = cb_mmio_rd32(e, O1V_BLK_PERI_IOM, O1V_PERI_IOM_GPIO081);
+        cb_mmio_wr32(e, O1V_BLK_PERI_IOM, O1V_PERI_IOM_GPIO081, (g81 & ~7u) | 0u);
+        /* PRJ-060 SAFE (< 0x800): 12.288 MHz MCLK1 (CDC_CLK) + I2S9/TDM9 pins */
+        o1v_enable_mclk1_and_i2s9(&e->ops);
+
+        uint16_t devid = 0u, boot_raw = 0u;
+        int mrc = o1v_cs47l92_probe_init(&e->ops, &devid, &boot_raw);
+        e->micDevId   = devid;
+        e->micBootRaw = boot_raw;
+        e->micProbed  = (devid >= 0x6360u && devid <= 0x6371u) ? 1 : 0;
+        e->micReady   = (mrc == 0) ? 1 : 0;
+        e->micLastErr = mrc;
+
+        uint16_t fll_raw2 = 0u, cp_ctl = 0u, cp_v = 0u, gp5 = 0u, gp7 = 0u;
+        (void)o1v_cs47l92_rd(&e->ops, CS47L92_REG_IRQ1_RAW_STATUS_2, &fll_raw2);
+        (void)o1v_cs47l92_rd(&e->ops, CS47L92_REG_MIC_CHARGE_PUMP_CTL, &cp_ctl);
+        (void)o1v_cs47l92_rd(&e->ops, CS47L92_REG_MIC_CHARGE_PUMP_1, &cp_v);
+        (void)o1v_cs47l92_rd(&e->ops, CS47L92_REG_GPIO5_CTRL_1, &gp5);
+        (void)o1v_cs47l92_rd(&e->ops, CS47L92_REG_GPIO7_CTRL_1, &gp7);
+        uint32_t lms_ro  = cb_mmio_rd32(e, O1V_BLK_LMS_CRG, O1V_LMS_CRG_CLK_CODEC_RO);
+        uint32_t lms_gt  = cb_mmio_rd32(e, O1V_BLK_LMS_CRG, O1V_LMS_CRG_CLK_CODEC_GT);
+        uint32_t lms_div = cb_mmio_rd32(e, O1V_BLK_LMS_CRG, O1V_LMS_CRG_CLK_CODEC_DIV);
+        uint32_t lms_mux = cb_mmio_rd32(e, O1V_BLK_LMS_CRG, O1V_LMS_CRG_CLK_CODEC_MUX);
+
+        v_log_str(e, "[o1audio v1.0.2.7] ADSP_ready="); v_log_dec(e, e->hwReady);
+        v_log_str(e, " I2C2_clk="); v_log_dec(e, (int32_t)e->i2c2ClkOk);
+        v_log_str(e, " comp=0x"); v_log_hex(e, e->i2c2CompType, 8u);
+        v_log_str(e, " ffa227="); v_log_dec(e, e->ffaPin227Rc);
+        v_log_str(e, " ffa228="); v_log_dec(e, e->ffaPin228Rc);
+        v_log_str(e, " CS47L92_id=0x"); v_log_hex(e, (uint32_t)devid, 4u);
+        v_log_str(e, " boot=0x"); v_log_hex(e, (uint32_t)boot_raw, 4u);
+        v_log_str(e, " fll2=0x"); v_log_hex(e, (uint32_t)fll_raw2, 4u);
+        v_log_str(e, " cp="); v_log_hex(e, (uint32_t)cp_ctl, 4u);
+        v_log_str(e, "/"); v_log_hex(e, (uint32_t)cp_v, 4u);
+        v_log_str(e, " aifp="); v_log_hex(e, (uint32_t)gp5, 4u);
+        v_log_str(e, "/"); v_log_hex(e, (uint32_t)gp7, 4u);
+        v_log_str(e, " lms="); v_log_hex(e, lms_ro, 8u);
+        v_log_str(e, "/"); v_log_hex(e, lms_gt, 8u);
+        v_log_str(e, "/"); v_log_hex(e, lms_div, 8u);
+        v_log_str(e, "/"); v_log_hex(e, lms_mux, 8u);
+        v_log_str(e, " rc="); v_log_dec(e, mrc);
+        v_log_str(e, " abrt=0x"); v_log_hex(e, e->lastAbrtSrc, 8u);
+        v_log_str(e, "\r\n");
+        v_log_flush_file(e);
+    } else {
+        e->micLastErr = -1;
+        v_log_str(e, "[o1audio v1.0.2.0] I2C2 MMIO map failed; mic degraded\r\n");
+        v_log_flush_file(e);
+    }
 }
 
 static NTSTATUS v_hw_init(O1AUDIO_ADAPTER *e) {
@@ -571,6 +832,7 @@ static NTSTATUS v_hw_init(O1AUDIO_ADAPTER *e) {
     ok &= v_map(&e->blks[O1V_BLK_IPC1_NS],    O1V_PA_PERI_IPC1_NS,  0x1000u, 0x1000u);
     ok &= v_map(&e->blks[O1V_BLK_SPMI],       O1V_PA_SPMI,          0x1000u, 0x1000u);
     ok &= v_map(&e->blks[O1V_BLK_IPC_RING],   O1V_PA_ADSP_IPC_RING, O1V_ADSP_IPC_RING_SIZE, O1V_ADSP_IPC_RING_SIZE);
+    ok &= v_map(&e->blks[O1V_BLK_LMS_CRG],    O1V_PA_LMS_CRG,       0x1000u, 0x800u);
     ok &= v_map(&e->perirIoc,                 0xEC139000ULL,        0x1000u, 0x800u);
     ok &= v_map(&e->gpioPeri,                 O1V_PA_GPIO_PERI,     0x1000u, 0x1000u);
     ok &= v_map(&e->i2c0,                     O1V_PA_I2C0,          0x1000u, 0x1000u);
@@ -581,7 +843,14 @@ static NTSTATUS v_hw_init(O1AUDIO_ADAPTER *e) {
     e->adspDdrPa = (uint32_t)O1A_ADSP_DDR_PA;
     ok &= (e->adspDdrVa != NULL);
 
+    /* Non-fatal optional mic resources: dw_i2c2 + disjoint capture DDR ring (0x492A0000) */
+    (void)v_map(&e->i2c2, O1V_PA_I2C2, 0x1000u, 0x1000u);
+    e->adspCapDdrVa = (volatile uint8_t *)MmMapIoSpace(O1V_PA_ADSP_CAP_DDR, O1V_ADSP_CAP_DDR_SIZE, (ULONG)MmWriteCombined);
+    e->adspCapDdrPa = (uint32_t)O1V_PA_ADSP_CAP_DDR;
+
     if (!ok) {
+        if (e->adspCapDdrVa) { MmUnmapIoSpace((PVOID)e->adspCapDdrVa, O1V_ADSP_CAP_DDR_SIZE); e->adspCapDdrVa = NULL; }
+        v_unmap(&e->i2c2);
         if (e->adspDdrVa) { MmUnmapIoSpace((PVOID)e->adspDdrVa, O1A_ADSP_DDR_SIZE); e->adspDdrVa = NULL; }
         for (int i = 0; i < O1V_BLK_COUNT; ++i) v_unmap(&e->blks[i]);
         v_unmap(&e->perirIoc); v_unmap(&e->gpioPeri); v_unmap(&e->i2c0); v_unmap(&e->i2c1);
@@ -592,13 +861,16 @@ static NTSTATUS v_hw_init(O1AUDIO_ADAPTER *e) {
     RtlInitUnicodeString(&spmiName, L"\\BaseNamedObjects\\O1SpmiFfaSync");
     e->spmiSyncEvent = IoCreateSynchronizationEvent(&spmiName, &e->spmiSyncHandle);
 
-    e->ops.ctx         = e;
-    e->ops.mmio_rd32   = cb_mmio_rd32;
-    e->ops.mmio_wr32   = cb_mmio_wr32;
-    e->ops.i2c_rd32_be = cb_i2c_rd32_be;
-    e->ops.i2c_wr32_be = cb_i2c_wr32_be;
-    e->ops.gpio_set    = cb_gpio_set;
-    e->ops.delay_us    = v_delay_us;
+    e->ops.ctx            = e;
+    e->ops.mmio_rd32      = cb_mmio_rd32;
+    e->ops.mmio_wr32      = cb_mmio_wr32;
+    e->ops.i2c_rd32_be    = cb_i2c_rd32_be;
+    e->ops.i2c_wr32_be    = cb_i2c_wr32_be;
+    e->ops.gpio_set       = cb_gpio_set;
+    e->ops.delay_us       = v_delay_us;
+    e->ops.i2c_rd16_be32  = cb_i2c_rd16_be32;
+    e->ops.i2c_wr16_be32  = cb_i2c_wr16_be32;
+    e->ops.ffa_pinmux_set = cb_ffa_pinmux_set;
 
     e->hwMapped = 1;
     v_hw_bringup_locked(e);
@@ -707,10 +979,112 @@ static void v_hw_apply_volume_locked(O1AUDIO_ADAPTER *e) {
     }
 }
 
+static void v_hw_cap_stop_locked(O1AUDIO_ADAPTER *e) {
+    if (!e->hwMapped) return;
+    if (e->capStreaming) {
+        uint8_t cmd_msg[8];
+        o1v_build_capture_cmd8(cmd_msg, 3u, 9u); /* stop/pause */
+        (void)v_send_adsp_msg(e, cmd_msg, sizeof(cmd_msg));
+        v_delay_us(e, 8000u);
+        o1v_build_capture_cmd8(cmd_msg, 1u, 0u); /* shutdown */
+        (void)v_send_adsp_msg(e, cmd_msg, sizeof(cmd_msg));
+        v_delay_us(e, 5000u);
+        (void)o1v_ipc_rx_drain(&e->ops, NULL);
+        e->capStreaming = 0;
+    }
+    if (e->micActive && e->micReady) {
+        (void)o1v_cs47l92_stop_mic(&e->ops);
+    }
+    e->micActive = 0;
+}
+
+static int v_hw_cap_start_locked(O1AUDIO_ADAPTER *e, uint32_t *ack_up, uint32_t *ack_st) {
+    if (ack_up) *ack_up = 0u;
+    if (ack_st) *ack_st = 0u;
+    if (!e->hwMapped || !e->adspCapDdrVa) return -1;
+    if (!e->hwReady) {
+        v_hw_bringup_locked(e);
+        if (!e->hwReady) return -2;
+    }
+    if (e->capStreaming) v_hw_cap_stop_locked(e);
+
+    /* Ensure MCLK1 + I2S9/TDM9 mux + CS47L92 mic path are active */
+    o1v_enable_mclk1_and_i2s9(&e->ops);
+    if (e->micReady) {
+        LONG mv = (a_load32(&e->micVolFixed[0]) / 2) + (a_load32(&e->micVolFixed[1]) / 2);
+        int mm = (a_load32(&e->micMuted) != 0);
+        if (o1v_cs47l92_start_mic(&e->ops, mv, mm) == 0) {
+            e->micActive = 1;
+        }
+    }
+
+    /* Zero 64 KiB capture DDR ring and post O1A_ADSP_PERIODS (8) free slots at hdr_pa+0x00
+     * (matches xring_audio.ko::fk_acore_capture_copy -> fk_acore_stream_data_recv) */
+    volatile uint32_t *zbuf = (volatile uint32_t *)e->adspCapDdrVa;
+    for (uint32_t i = 0; i < (O1V_ADSP_CAP_DDR_SIZE / 4u); ++i) zbuf[i] = 0u;
+
+    uint32_t hdr_pa  = e->adspCapDdrPa;
+    uint32_t ring_pa = hdr_pa + 0x20u;
+    *(volatile uint32_t *)(e->adspCapDdrVa + 0x00u) = O1A_ADSP_PERIODS;
+    e->adspCapDdrVa[0x09u] = (uint8_t)(O1A_ADSP_PERIOD_BYTES & 0xFFu);
+    e->adspCapDdrVa[0x0Au] = (uint8_t)((O1A_ADSP_PERIOD_BYTES >> 8) & 0xFFu);
+    e->adspCapDdrVa[0x0Bu] = (uint8_t)((O1A_ADSP_PERIOD_BYTES >> 16) & 0xFFu);
+    e->adspCapDdrVa[0x0Cu] = (uint8_t)((O1A_ADSP_PERIOD_BYTES >> 24) & 0xFFu);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    (void)o1v_ipc_rx_drain(&e->ops, NULL);
+
+    uint8_t startup_msg[129];
+    uint32_t rx_up[4] = { 0 }, rx_st[4] = { 0 };
+    o1v_build_capture_startup(startup_msg, hdr_pa, ring_pa, O1A_ADSP_PERIOD_BYTES, (uint16_t)O1A_ADSP_PERIODS);
+    if (v_send_adsp_msg(e, startup_msg, sizeof(startup_msg)) != 0) {
+        e->micLastErr = -20;
+        return -3;
+    }
+    if (ack_up) *ack_up = 1u;
+    v_delay_us(e, 20000u);
+    uint32_t n_up = o1v_ipc_rx_drain(&e->ops, rx_up);
+
+    uint8_t cmd_msg[8];
+    o1v_build_capture_cmd8(cmd_msg, 3u, 3u); /* start */
+    if (v_send_adsp_msg(e, cmd_msg, sizeof(cmd_msg)) != 0) {
+        e->micLastErr = -21;
+        v_log_str(e, "[o1audio cap] START fail n_up="); v_log_dec(e, (int32_t)n_up);
+        v_log_str(e, " rx_up="); v_log_hex(e, rx_up[0], 8u); v_log_str(e, "/"); v_log_hex(e, rx_up[1], 8u);
+        v_log_str(e, "\r\n"); v_log_flush_file(e);
+        return -4;
+    }
+    if (ack_st) *ack_st = 1u;
+    v_delay_us(e, 20000u);
+    uint32_t n_st = o1v_ipc_rx_drain(&e->ops, rx_st);
+    v_log_str(e, "[o1audio cap] START ok n_up="); v_log_dec(e, (int32_t)n_up);
+    v_log_str(e, " rx_up="); v_log_hex(e, rx_up[0], 8u); v_log_str(e, "/"); v_log_hex(e, rx_up[1], 8u);
+    v_log_str(e, " n_st="); v_log_dec(e, (int32_t)n_st);
+    v_log_str(e, " rx_st="); v_log_hex(e, rx_st[0], 8u); v_log_str(e, "/"); v_log_hex(e, rx_st[1], 8u);
+    v_log_str(e, "\r\n"); v_log_flush_file(e);
+
+    e->capStreaming = 1;
+    a_store32(&e->micVolDirty, 0);
+    return 0;
+}
+
+static void v_hw_apply_mic_volume_locked(O1AUDIO_ADAPTER *e) {
+    if (!e->hwMapped || !e->micReady) return;
+    LONG mv = (a_load32(&e->micVolFixed[0]) / 2) + (a_load32(&e->micVolFixed[1]) / 2);
+    int mm = (a_load32(&e->micMuted) != 0);
+    (void)o1v_cs47l92_set_mic_vol_mute(&e->ops, mv, mm);
+}
+
 static void v_hw_cleanup(O1AUDIO_ADAPTER *e) {
     (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
     if (e->hwMapped) {
+        v_hw_cap_stop_locked(e);
         v_hw_stream_stop_locked(e);
+        if (e->adspCapDdrVa) {
+            MmUnmapIoSpace((PVOID)e->adspCapDdrVa, O1V_ADSP_CAP_DDR_SIZE);
+            e->adspCapDdrVa = NULL;
+        }
+        v_unmap(&e->i2c2);
         if (e->adspDdrVa) {
             MmUnmapIoSpace((PVOID)e->adspDdrVa, O1A_ADSP_DDR_SIZE);
             e->adspDdrVa = NULL;
@@ -727,6 +1101,7 @@ static void v_hw_cleanup(O1AUDIO_ADAPTER *e) {
         }
         e->hwMapped = 0;
         e->hwReady = 0;
+        e->micReady = 0;
     }
     (void)KeReleaseMutex(&e->hwLock, 0);
 }
@@ -753,6 +1128,35 @@ static void o1_push_adsp_period(O1WAVE_STREAM *s) {
     (void)o1v_ipc_rx_drain(&e->ops, NULL);
 }
 
+static void o1_pull_adsp_capture_period(O1WAVE_STREAM *s, int16_t out_s16[O1A_ADSP_PERIOD_FRAMES * 2u], int *got_hw) {
+    O1AUDIO_ADAPTER *e = s->adapter;
+    if (got_hw) *got_hw = 0;
+    if (e->adspCapDdrVa && e->capStreaming) {
+        __asm__ volatile("dsb ld" ::: "memory");
+        uint32_t wptr = *(const volatile uint32_t *)(e->adspCapDdrVa + 0x04u);
+        if (wptr != s->capRdPeriods) {
+            if (wptr - s->capRdPeriods > O1A_ADSP_PERIODS) {
+                s->capRdPeriods = wptr - 1u;
+            }
+            uint32_t slot = s->capRdPeriods % O1A_ADSP_PERIODS;
+            const volatile uint32_t *src = (const volatile uint32_t *)(e->adspCapDdrVa + 0x20u + slot * O1A_ADSP_PERIOD_BYTES);
+            uint32_t *dst = (uint32_t *)out_s16;
+            const uint32_t nwords = O1A_ADSP_PERIOD_BYTES / 4u;
+            for (uint32_t i = 0; i < nwords; ++i) dst[i] = src[i];
+            __asm__ volatile("dsb sy" ::: "memory");
+            s->capRdPeriods++;
+            *(volatile uint32_t *)(e->adspCapDdrVa + 0x00u) = s->capRdPeriods + O1A_ADSP_PERIODS;
+            __asm__ volatile("dsb sy" ::: "memory");
+            e->capPeriodsRx++;
+            (void)o1v_ipc_rx_drain(&e->ops, NULL);
+            if (got_hw) *got_hw = 1;
+            return;
+        }
+    }
+    /* Graceful silence if ADSP hasn't produced a new period yet */
+    v_memzero(out_s16, O1A_ADSP_PERIOD_BYTES);
+}
+
 static void o1_pump_thread_proc(PVOID ctx) {
     O1WAVE_STREAM *s = (O1WAVE_STREAM *)ctx;
     O1AUDIO_ADAPTER *e = s->adapter;
@@ -770,6 +1174,104 @@ static void o1_pump_thread_proc(PVOID ctx) {
         LARGE_INTEGER qpcFreq, qpcStart;
         qpcStart = KeQueryPerformanceCounter(&qpcFreq);
         if (qpcFreq.QuadPart <= 0) qpcFreq.QuadPart = 10000000LL;
+
+        if (s->isCapture) {
+            ULONGLONG runFrames = 0ULL;
+            ULONGLONG lastNotifIdx = 0ULL;
+            ULONG stageReadFrames = O1A_ADSP_PERIOD_FRAMES; /* empty -> pull first period */
+            int16_t *stageS16 = (int16_t *)s->adspStage;
+            ULONG blkAlign = s->blockAlign ? s->blockAlign : 4u;
+
+            while (a_load32(&s->streamRunning) && !a_load32(&s->threadStop)) {
+                LARGE_INTEGER sleepLi;
+                sleepLi.QuadPart = -40000LL; /* 4 ms */
+                (void)KeDelayExecutionThread(0, 0, &sleepLi);
+                if (!a_load32(&s->streamRunning) || a_load32(&s->threadStop)) break;
+
+                LARGE_INTEGER qpcNow = KeQueryPerformanceCounter(NULL);
+                ULONGLONG dt = (qpcNow.QuadPart > qpcStart.QuadPart)
+                               ? (ULONGLONG)(qpcNow.QuadPart - qpcStart.QuadPart) : 0ULL;
+                ULONGLONG freq = (ULONGLONG)qpcFreq.QuadPart;
+                ULONGLONG targetFrames = (dt / freq) * O1A_SAMPLE_RATE + ((dt % freq) * O1A_SAMPLE_RATE) / freq;
+
+                if (targetFrames > runFrames) {
+                    ULONGLONG deltaFrames = targetFrames - runFrames;
+                    if (deltaFrames > 3840ULL) { /* cap 80 ms */
+                        deltaFrames = 3840ULL;
+                        runFrames = targetFrames - deltaFrames;
+                    }
+
+                    ULONG bufSz = s->waveBufSize;
+                    uint8_t *va = s->waveVa;
+                    int mutedNow = (a_load32(&e->micMuted) != 0);
+
+                    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&s->lock);
+                    ULONGLONG wrPos = s->writeOffset;
+                    KeReleaseSpinLock(&s->lock, irql);
+
+                    ULONGLONG remFrames = deltaFrames;
+                    while (remFrames > 0ULL && va && bufSz >= blkAlign) {
+                        if (stageReadFrames >= O1A_ADSP_PERIOD_FRAMES) {
+                            int got_hw = 0;
+                            o1_pull_adsp_capture_period(s, stageS16, &got_hw);
+                            stageReadFrames = 0u;
+                        }
+                        ULONG avail = O1A_ADSP_PERIOD_FRAMES - stageReadFrames;
+                        ULONG take = (remFrames < (ULONGLONG)avail) ? (ULONG)remFrames : avail;
+                        uint32_t pk = 0u, rms = 0u;
+                        wrPos = (ULONGLONG)o1v_capture_convert_pcm(
+                            &stageS16[stageReadFrames * 2u], take,
+                            va, bufSz, (ULONG)(wrPos % bufSz),
+                            s->channels, s->bitsPerSample, 32768u, mutedNow,
+                            &pk, &rms);
+                        if (pk > 0u || rms > 0u) {
+                            e->capPeakAbs = pk;
+                            e->capRms     = rms;
+                        }
+                        stageReadFrames += take;
+                        remFrames -= take;
+                    }
+                    runFrames += deltaFrames;
+                    ULONGLONG runBytes = runFrames * (ULONGLONG)blkAlign;
+
+                    PKEVENT evCopy[O1A_MAX_NOTIF_EVENTS];
+                    ULONG evCnt = 0u;
+                    int shouldNotify = 0;
+                    irql = KeAcquireSpinLockRaiseToDpc(&s->lock);
+                    s->writeOffset = wrPos;
+                    s->playOffset  = wrPos;
+                    if (s->notifCount > 0u && bufSz > 0u) {
+                        ULONG periodBytes = bufSz / s->notifCount;
+                        if (periodBytes > 0u) {
+                            ULONGLONG idx = runBytes / (ULONGLONG)periodBytes;
+                            if (idx > lastNotifIdx) {
+                                lastNotifIdx = idx;
+                                shouldNotify = 1;
+                                evCnt = s->notifEventCount;
+                                for (ULONG k = 0; k < evCnt && k < O1A_MAX_NOTIF_EVENTS; ++k) {
+                                    evCopy[k] = s->notifEvents[k];
+                                }
+                            }
+                        }
+                    }
+                    KeReleaseSpinLock(&s->lock, irql);
+
+                    if (shouldNotify) {
+                        for (ULONG k = 0; k < evCnt; ++k) {
+                            if (evCopy[k]) (void)KeSetEvent(evCopy[k], 0, 0);
+                        }
+                    }
+                }
+
+                if (a_xchg32(&e->micVolDirty, 0) != 0) {
+                    (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+                    v_hw_apply_mic_volume_locked(e);
+                    (void)KeReleaseMutex(&e->hwLock, 0);
+                }
+            }
+            KeSetEvent(&s->idleEvent, 0, 0);
+            continue;
+        }
 
         ULONGLONG runBytes = 0ULL;
         ULONGLONG lastNotifIdx = 0ULL;
@@ -924,7 +1426,11 @@ static void o1_stream_stop_pump(O1WAVE_STREAM *s, int reset_pos) {
         s->timerBoosted = 0;
     }
     (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
-    v_hw_stream_stop_locked(e);
+    if (s->isCapture) {
+        v_hw_cap_stop_locked(e);
+    } else {
+        v_hw_stream_stop_locked(e);
+    }
     (void)KeReleaseMutex(&e->hwLock, 0);
 
     if (reset_pos) {
@@ -939,7 +1445,7 @@ static void o1_stream_stop_pump(O1WAVE_STREAM *s, int reset_pos) {
  * IMiniportWaveRTStream + IMiniportWaveRTStreamNotification Implementation
  * ========================================================================= */
 
-static int o1_validate_format(PKSDATAFORMAT fmt) {
+static int o1_validate_format_ex(PKSDATAFORMAT fmt, BOOLEAN capture, ULONG *outCh, ULONG *outBits) {
     if (!fmt || fmt->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return 0;
     if (!o1_guid_eq(&fmt->MajorFormat, &O1_KSDATAFORMAT_TYPE_AUDIO)) return 0;
     if (!o1_guid_eq(&fmt->SubFormat, &O1_KSDATAFORMAT_SUBTYPE_PCM)) return 0;
@@ -947,15 +1453,26 @@ static int o1_validate_format(PKSDATAFORMAT fmt) {
 
     const KSDATAFORMAT_WAVEFORMATEX *wf = (const KSDATAFORMAT_WAVEFORMATEX *)fmt;
     const WAVEFORMATEX *w = &wf->WaveFormatEx;
-    if (w->nChannels != O1A_CHANNELS || w->nSamplesPerSec != O1A_SAMPLE_RATE || w->wBitsPerSample != O1A_BITS_PER_SAMPLE) {
-        return 0;
+    if (w->nSamplesPerSec != O1A_SAMPLE_RATE) return 0;
+
+    if (!capture) {
+        if (w->nChannels != O1A_CHANNELS || w->wBitsPerSample != O1A_BITS_PER_SAMPLE) return 0;
+    } else {
+        if (w->nChannels != 1u && w->nChannels != 2u) return 0;
+        if (w->wBitsPerSample != 16u && w->wBitsPerSample != 24u && w->wBitsPerSample != 32u) return 0;
     }
-    if (w->wFormatTag == WAVE_FORMAT_PCM) return 1;
-    if (w->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->FormatSize >= sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE)) {
+
+    int ok = 0;
+    if (w->wFormatTag == WAVE_FORMAT_PCM) ok = 1;
+    else if (w->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->FormatSize >= sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE)) {
         const KSDATAFORMAT_WAVEFORMATEXTENSIBLE *wfe = (const KSDATAFORMAT_WAVEFORMATEXTENSIBLE *)fmt;
-        if (o1_guid_eq(&wfe->WaveFormatExt.SubFormat, &O1_KSDATAFORMAT_SUBTYPE_PCM)) return 1;
+        if (o1_guid_eq(&wfe->WaveFormatExt.SubFormat, &O1_KSDATAFORMAT_SUBTYPE_PCM)) ok = 1;
     }
-    return 0;
+    if (ok) {
+        if (outCh) *outCh = w->nChannels;
+        if (outBits) *outBits = w->wBitsPerSample;
+    }
+    return ok;
 }
 
 static NTSTATUS Stream_QueryInterface(PVOID This, REFIID riid, PVOID *ppv) {
@@ -1005,8 +1522,9 @@ static ULONG Stream_Release(PVOID This) {
             s->portStream->lpVtbl->Release(s->portStream);
             s->portStream = NULL;
         }
-        if (s->adapter && s->adapter->activeStream == s) {
-            s->adapter->activeStream = NULL;
+        if (s->adapter) {
+            if (!s->isCapture && s->adapter->activeStream == s) s->adapter->activeStream = NULL;
+            if (s->isCapture && s->adapter->activeCaptureStream == s) s->adapter->activeCaptureStream = NULL;
         }
         ExFreePoolWithTag(s, O1A_POOL_TAG);
     }
@@ -1014,8 +1532,13 @@ static ULONG Stream_Release(PVOID This) {
 }
 
 static NTSTATUS Stream_SetFormat(PVOID This, PKSDATAFORMAT DataFormat) {
-    (void)This;
-    return o1_validate_format(DataFormat) ? STATUS_SUCCESS : STATUS_NO_MATCH;
+    O1WAVE_STREAM *s = (O1WAVE_STREAM *)This;
+    ULONG ch = 0u, bits = 0u;
+    if (!o1_validate_format_ex(DataFormat, s->isCapture ? 1u : 0u, &ch, &bits)) return STATUS_NO_MATCH;
+    s->channels      = ch;
+    s->bitsPerSample = bits;
+    s->blockAlign    = ch * (bits / 8u);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS Stream_SetState(PVOID This, KSSTATE State) {
@@ -1025,15 +1548,25 @@ static NTSTATUS Stream_SetState(PVOID This, KSSTATE State) {
     if (State == s->state) return STATUS_SUCCESS;
 
     if (State == KSSTATE_RUN) {
-        if (!s->waveVa || s->waveBufSize < O1A_BLOCK_ALIGN) return STATUS_INVALID_DEVICE_STATE;
+        ULONG blkAlign = s->blockAlign ? s->blockAlign : O1A_BLOCK_ALIGN;
+        if (!s->waveVa || s->waveBufSize < blkAlign) return STATUS_INVALID_DEVICE_STATE;
 
-        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
-        uint32_t wrp = O1A_ADSP_PREFILL;
-        int rc = v_hw_stream_start_locked(e, &wrp);
-        (void)KeReleaseMutex(&e->hwLock, 0);
-        if (rc != 0) return STATUS_UNSUCCESSFUL;
+        if (s->isCapture) {
+            (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+            int rc = v_hw_cap_start_locked(e, NULL, NULL);
+            (void)KeReleaseMutex(&e->hwLock, 0);
+            /* Graceful degradation: if codec/ADSP unavailable, still run pump with silence */
+            (void)rc;
+            s->capRdPeriods = 0u;
+        } else {
+            (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+            uint32_t wrp = O1A_ADSP_PREFILL;
+            int rc = v_hw_stream_start_locked(e, &wrp);
+            (void)KeReleaseMutex(&e->hwLock, 0);
+            if (rc != 0) return STATUS_UNSUCCESSFUL;
+            s->adspWrPeriods = wrp;
+        }
 
-        s->adspWrPeriods = wrp;
         if (!s->timerBoosted) {
             (void)ExSetTimerResolution(5000u, 1);
             s->timerBoosted = 1;
@@ -1077,8 +1610,9 @@ static NTSTATUS Stream_AllocateInternal(O1WAVE_STREAM *s, ULONG NotificationCoun
     }
 
     /* Round RequestedSize cleanly to frame & notification-count alignment */
-    ULONG align = O1A_BLOCK_ALIGN;
-    if (NotificationCount > 0u) align = NotificationCount * O1A_BLOCK_ALIGN;
+    ULONG blkAlign = s->blockAlign ? s->blockAlign : O1A_BLOCK_ALIGN;
+    ULONG align = blkAlign;
+    if (NotificationCount > 0u) align = NotificationCount * blkAlign;
     ULONG actual = RequestedSize;
     if (actual < 3840u) actual = 3840u;        /* min 20 ms */
     if (actual > 262144u) actual = 262144u;    /* max 256 KiB */
@@ -1253,6 +1787,31 @@ static const PKSDATARANGE g_WavePinDataRangePtrsStream[] = {
     (PKSDATARANGE)&g_WavePinDataRangesStream[0]
 };
 
+static KSDATARANGE_AUDIO g_WavePinDataRangesCapture[] = {
+    {
+        {
+            {
+                sizeof(KSDATARANGE_AUDIO),
+                0u,
+                0u,
+                0u,
+                /* MajorFormat */ { 0x73647561u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } },
+                /* SubFormat   */ { 0x00000001u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } },
+                /* Specifier   */ { 0x05589F81u, 0xC356u, 0x11CEu, { 0xBFu, 0x01u, 0x00u, 0xAAu, 0x00u, 0x55u, 0x59u, 0x5Au } }
+            }
+        },
+        2u,               /* MaximumChannels: supports Mono (1ch) and Stereo (2ch) */
+        16u,              /* MinimumBitsPerSample: 16-bit */
+        32u,              /* MaximumBitsPerSample: 16/24/32-bit */
+        O1A_SAMPLE_RATE,
+        O1A_SAMPLE_RATE
+    }
+};
+
+static const PKSDATARANGE g_WavePinDataRangePtrsCapture[] = {
+    (PKSDATARANGE)&g_WavePinDataRangesCapture[0]
+};
+
 static KSDATARANGE g_PinDataRangesAnalog[] = {
     {
         {
@@ -1301,21 +1860,55 @@ static const PCPIN_DESCRIPTOR g_WavePins[] = {
             NULL,
             { 0LL }
         }
+    },
+    /* Pin 2: Wave Capture Host Pin (OUT, SINK) */
+    {
+        1u, 1u, 0u,
+        NULL,
+        {
+            0u, NULL,
+            0u, NULL,
+            1u, g_WavePinDataRangePtrsCapture,
+            KSPIN_DATAFLOW_OUT,
+            KSPIN_COMMUNICATION_SINK,
+            &O1_KSCATEGORY_AUDIO,
+            NULL,
+            { 0LL }
+        }
+    },
+    /* Pin 3: Wave Capture Bridge Input <- Topology Pin 3 */
+    {
+        0u, 0u, 0u,
+        NULL,
+        {
+            0u, NULL,
+            0u, NULL,
+            1u, g_PinDataRangePtrsAnalog,
+            KSPIN_DATAFLOW_IN,
+            KSPIN_COMMUNICATION_NONE,
+            &O1_KSCATEGORY_AUDIO,
+            NULL,
+            { 0LL }
+        }
     }
 };
 
 static const PCNODE_DESCRIPTOR g_WaveNodes[] = {
-    { 0u, NULL, &O1_KSNODETYPE_DAC, NULL }
+    { 0u, NULL, &O1_KSNODETYPE_DAC, NULL },
+    { 0u, NULL, &O1_KSNODETYPE_ADC, NULL }
 };
 
 static const PCCONNECTION_DESCRIPTOR g_WaveConnections[] = {
-    { KSFILTER_NODE, 0u, 0u, 1u },
-    { 0u, 0u, KSFILTER_NODE, 1u }
+    { KSFILTER_NODE, 0u, 0u, 1u }, /* Render Host Pin 0 -> DAC In */
+    { 0u, 0u, KSFILTER_NODE, 1u }, /* DAC Out -> Render Bridge Pin 1 */
+    { KSFILTER_NODE, 3u, 1u, 1u }, /* Capture Bridge Pin 3 -> ADC In */
+    { 1u, 0u, KSFILTER_NODE, 2u }  /* ADC Out -> Capture Host Pin 2 */
 };
 
 static const GUID g_WaveCategories[] = {
     { 0x6994AD04u, 0x93EFu, 0x11D0u, { 0xA3u, 0xCCu, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u } }, /* AUDIO */
     { 0x65E8773Eu, 0x8F56u, 0x11D0u, { 0xA3u, 0xB9u, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u } }, /* RENDER */
+    { 0x65E8773Du, 0x8F56u, 0x11D0u, { 0xA3u, 0xB9u, 0x00u, 0xA0u, 0xC9u, 0x22u, 0x31u, 0x96u } }, /* CAPTURE */
     { 0xEB115FFCu, 0x10C8u, 0x4964u, { 0x83u, 0x1Du, 0x6Du, 0xCBu, 0x02u, 0xE6u, 0xF2u, 0x3Fu } }  /* REALTIME */
 };
 
@@ -1323,14 +1916,14 @@ static PCFILTER_DESCRIPTOR g_WaveFilterDesc = {
     0u,
     NULL,
     sizeof(PCPIN_DESCRIPTOR),
-    2u,
+    4u,
     g_WavePins,
     sizeof(PCNODE_DESCRIPTOR),
-    1u,
-    g_WaveNodes,
     2u,
+    g_WaveNodes,
+    4u,
     g_WaveConnections,
-    3u,
+    4u,
     g_WaveCategories
 };
 
@@ -1373,16 +1966,29 @@ static NTSTATUS Wave_DataRangeIntersection(PVOID This, ULONG PinId, PKSDATARANGE
                                            PVOID ResultantFormat, ULONG *ResultantFormatLength)
 {
     (void)This; (void)MatchingDataRange;
-    if (PinId != 0u || !DataRange || !ResultantFormatLength) return STATUS_INVALID_PARAMETER;
+    if ((PinId != 0u && PinId != 2u) || !DataRange || !ResultantFormatLength) return STATUS_INVALID_PARAMETER;
     if (!o1_guid_eq(&DataRange->MajorFormat, &O1_KSDATAFORMAT_TYPE_AUDIO)) return STATUS_NO_MATCH;
 
-    /* Check KSDATARANGE_AUDIO constraints if provided */
+    ULONG ch = O1A_CHANNELS;
+    ULONG bits = O1A_BITS_PER_SAMPLE;
     if (DataRange->FormatSize >= sizeof(KSDATARANGE_AUDIO)) {
         const KSDATARANGE_AUDIO *a = (const KSDATARANGE_AUDIO *)DataRange;
-        if (a->MaximumChannels < O1A_CHANNELS ||
-            a->MinimumBitsPerSample > O1A_BITS_PER_SAMPLE || a->MaximumBitsPerSample < O1A_BITS_PER_SAMPLE ||
-            a->MinimumSampleFrequency > O1A_SAMPLE_RATE   || a->MaximumSampleFrequency < O1A_SAMPLE_RATE) {
+        if (a->MinimumSampleFrequency > O1A_SAMPLE_RATE || a->MaximumSampleFrequency < O1A_SAMPLE_RATE) {
             return STATUS_NO_MATCH;
+        }
+        if (PinId == 0u) {
+            if (a->MaximumChannels < O1A_CHANNELS ||
+                a->MinimumBitsPerSample > O1A_BITS_PER_SAMPLE || a->MaximumBitsPerSample < O1A_BITS_PER_SAMPLE) {
+                return STATUS_NO_MATCH;
+            }
+        } else {
+            /* Capture Pin 2: prefer 2ch 16-bit, allow 1ch or 24/32-bit if requested */
+            if (a->MaximumChannels < 1u) return STATUS_NO_MATCH;
+            ch = (a->MaximumChannels >= 2u) ? 2u : 1u;
+            if (a->MinimumBitsPerSample <= 16u && a->MaximumBitsPerSample >= 16u) bits = 16u;
+            else if (a->MinimumBitsPerSample <= 24u && a->MaximumBitsPerSample >= 24u) bits = 24u;
+            else if (a->MinimumBitsPerSample <= 32u && a->MaximumBitsPerSample >= 32u) bits = 32u;
+            else return STATUS_NO_MATCH;
         }
     }
 
@@ -1391,19 +1997,20 @@ static NTSTATUS Wave_DataRangeIntersection(PVOID This, ULONG PinId, PKSDATARANGE
     if (OutputBufferLength == 0u) return STATUS_BUFFER_OVERFLOW;
     if (OutputBufferLength < need || !ResultantFormat) return STATUS_BUFFER_TOO_SMALL;
 
+    ULONG blkAlign = ch * (bits / 8u);
     KSDATAFORMAT_WAVEFORMATEX *out = (KSDATAFORMAT_WAVEFORMATEX *)ResultantFormat;
     v_memzero(out, sizeof(*out));
     out->DataFormat.FormatSize   = need;
-    out->DataFormat.SampleSize   = O1A_BLOCK_ALIGN;
+    out->DataFormat.SampleSize   = blkAlign;
     out->DataFormat.MajorFormat  = O1_KSDATAFORMAT_TYPE_AUDIO;
     out->DataFormat.SubFormat    = O1_KSDATAFORMAT_SUBTYPE_PCM;
     out->DataFormat.Specifier    = O1_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
     out->WaveFormatEx.wFormatTag      = WAVE_FORMAT_PCM;
-    out->WaveFormatEx.nChannels       = O1A_CHANNELS;
+    out->WaveFormatEx.nChannels       = (WORD)ch;
     out->WaveFormatEx.nSamplesPerSec  = O1A_SAMPLE_RATE;
-    out->WaveFormatEx.nAvgBytesPerSec = O1A_BYTES_PER_SEC;
-    out->WaveFormatEx.nBlockAlign     = O1A_BLOCK_ALIGN;
-    out->WaveFormatEx.wBitsPerSample  = O1A_BITS_PER_SAMPLE;
+    out->WaveFormatEx.nAvgBytesPerSec = O1A_SAMPLE_RATE * blkAlign;
+    out->WaveFormatEx.nBlockAlign     = (WORD)blkAlign;
+    out->WaveFormatEx.wBitsPerSample  = (WORD)bits;
     out->WaveFormatEx.cbSize          = 0u;
     return STATUS_SUCCESS;
 }
@@ -1421,18 +2028,25 @@ static NTSTATUS Wave_NewStream(PVOID This, PMINIPORTWAVERTSTREAM *Stream, PPORTW
                                ULONG Pin, BOOLEAN Capture, PKSDATAFORMAT DataFormat)
 {
     O1MINIPORT_WAVE *w = (O1MINIPORT_WAVE *)This;
-    if (!Stream || !PortStream || Pin != 0u || Capture) return STATUS_INVALID_PARAMETER;
-    if (!o1_validate_format(DataFormat)) return STATUS_NO_MATCH;
+    if (!Stream || !PortStream) return STATUS_INVALID_PARAMETER;
+    if (!Capture && Pin != 0u) return STATUS_INVALID_PARAMETER;
+    if (Capture && Pin != 2u)  return STATUS_INVALID_PARAMETER;
+    ULONG ch = 0u, bits = 0u;
+    if (!o1_validate_format_ex(DataFormat, Capture, &ch, &bits)) return STATUS_NO_MATCH;
 
     O1WAVE_STREAM *s = (O1WAVE_STREAM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(O1WAVE_STREAM), O1A_POOL_TAG);
     if (!s) return STATUS_INSUFFICIENT_RESOURCES;
     v_memzero(s, sizeof(*s));
 
-    s->lpVtbl     = &g_StreamVtbl;
-    s->refCount   = 1;
-    s->adapter    = w->adapter;
-    s->portStream = PortStream;
-    s->state      = KSSTATE_STOP;
+    s->lpVtbl        = &g_StreamVtbl;
+    s->refCount      = 1;
+    s->adapter       = w->adapter;
+    s->portStream    = PortStream;
+    s->isCapture     = Capture ? 1 : 0;
+    s->channels      = ch;
+    s->bitsPerSample = bits;
+    s->blockAlign    = ch * (bits / 8u);
+    s->state         = KSSTATE_STOP;
     PortStream->lpVtbl->AddRef(PortStream);
     KeInitializeSpinLock(&s->lock);
     KeInitializeEvent(&s->wakeEvent, 1 /* SynchronizationEvent */, 0);
@@ -1451,7 +2065,11 @@ static NTSTATUS Wave_NewStream(PVOID This, PMINIPORTWAVERTSTREAM *Stream, PPORTW
     }
     (void)ObReferenceObjectByHandle(s->threadHandle, THREAD_ALL_ACCESS, NULL, 0, &s->threadObj, NULL);
 
-    w->adapter->activeStream = s;
+    if (Capture) {
+        w->adapter->activeCaptureStream = s;
+    } else {
+        w->adapter->activeStream = s;
+    }
     *Stream = (PMINIPORTWAVERTSTREAM)s;
     return STATUS_SUCCESS;
 }
@@ -1485,6 +2103,13 @@ static const IMiniportWaveRTVtbl g_WaveVtbl = {
 
 static NTSTATUS Topo_HandleVolume(PPCPROPERTY_REQUEST req) {
     O1AUDIO_ADAPTER *e = &g_adapter;
+    int isMic = (req->Node == 2u) ? 1 : 0;
+    LONG minVol  = isMic ? O1A_MIC_VOL_MIN_FIXED  : O1A_VOL_MIN_DB_FIXED;
+    LONG maxVol  = isMic ? O1A_MIC_VOL_MAX_FIXED  : O1A_VOL_MAX_DB_FIXED;
+    ULONG stepV  = isMic ? O1A_MIC_VOL_STEP_FIXED : O1A_VOL_STEP_DB_FIXED;
+    volatile LONG *volArr = isMic ? e->micVolFixed : e->winVolFixed;
+    volatile LONG *dirtyP = isMic ? &e->micVolDirty : &e->volDirty;
+
     if (req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
         const ULONG total = (ULONG)(sizeof(KSPROPERTY_DESCRIPTION) +
                                     sizeof(KSPROPERTY_MEMBERSHEADER) +
@@ -1521,10 +2146,10 @@ static NTSTATUS Topo_HandleVolume(PPCPROPERTY_REQUEST req) {
 
             PKSPROPERTY_STEPPING_LONG r = (PKSPROPERTY_STEPPING_LONG)(m + 1);
             for (ULONG i = 0; i < 2u; ++i) {
-                r[i].SteppingDelta        = O1A_VOL_STEP_DB_FIXED;
+                r[i].SteppingDelta        = stepV;
                 r[i].Reserved             = 0u;
-                r[i].Bounds.SignedMinimum = O1A_VOL_MIN_DB_FIXED;
-                r[i].Bounds.SignedMaximum = O1A_VOL_MAX_DB_FIXED;
+                r[i].Bounds.SignedMinimum = minVol;
+                r[i].Bounds.SignedMaximum = maxVol;
             }
             req->ValueSize = total;
             return STATUS_SUCCESS;
@@ -1543,23 +2168,23 @@ static NTSTATUS Topo_HandleVolume(PPCPROPERTY_REQUEST req) {
 
     if (req->Verb & KSPROPERTY_TYPE_GET) {
         ULONG idx = (ch == 1) ? 1u : 0u;
-        *(LONG *)req->Value = a_load32(&e->winVolFixed[idx]);
+        *(LONG *)req->Value = a_load32(&volArr[idx]);
         req->ValueSize = sizeof(LONG);
         return STATUS_SUCCESS;
     }
     if (req->Verb & KSPROPERTY_TYPE_SET) {
         LONG val = *(const LONG *)req->Value;
-        if (val > O1A_VOL_MAX_DB_FIXED) val = O1A_VOL_MAX_DB_FIXED;
-        if (val < O1A_VOL_MIN_DB_FIXED) val = O1A_VOL_MIN_DB_FIXED;
+        if (val > maxVol) val = maxVol;
+        if (val < minVol) val = minVol;
         if (ch == 0) {
-            a_store32(&e->winVolFixed[0], val);
+            a_store32(&volArr[0], val);
         } else if (ch == 1) {
-            a_store32(&e->winVolFixed[1], val);
+            a_store32(&volArr[1], val);
         } else {
-            a_store32(&e->winVolFixed[0], val);
-            a_store32(&e->winVolFixed[1], val);
+            a_store32(&volArr[0], val);
+            a_store32(&volArr[1], val);
         }
-        a_store32(&e->volDirty, 1);
+        a_store32(dirtyP, 1);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -1567,6 +2192,10 @@ static NTSTATUS Topo_HandleVolume(PPCPROPERTY_REQUEST req) {
 
 static NTSTATUS Topo_HandleMute(PPCPROPERTY_REQUEST req) {
     O1AUDIO_ADAPTER *e = &g_adapter;
+    int isMic = (req->Node == 3u) ? 1 : 0;
+    volatile LONG *muteP  = isMic ? &e->micMuted    : &e->muted;
+    volatile LONG *dirtyP = isMic ? &e->micVolDirty : &e->volDirty;
+
     if (req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
         if (req->ValueSize == sizeof(ULONG) && req->Value) {
             *(ULONG *)req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
@@ -1592,14 +2221,14 @@ static NTSTATUS Topo_HandleMute(PPCPROPERTY_REQUEST req) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (req->Verb & KSPROPERTY_TYPE_GET) {
-        *(BOOL *)req->Value = a_load32(&e->muted) ? 1 : 0;
+        *(BOOL *)req->Value = a_load32(muteP) ? 1 : 0;
         req->ValueSize = sizeof(BOOL);
         return STATUS_SUCCESS;
     }
     if (req->Verb & KSPROPERTY_TYPE_SET) {
         LONG m = (*(const BOOL *)req->Value) ? 1 : 0;
-        a_store32(&e->muted, m);
-        a_store32(&e->volDirty, 1);
+        a_store32(muteP, m);
+        a_store32(dirtyP, 1);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -1708,7 +2337,7 @@ static const PCAUTOMATION_TABLE g_TopoFilterAutomation = {
 };
 
 static const PCPIN_DESCRIPTOR g_TopoPins[] = {
-    /* Pin 0: Bridge Input <- WaveRT Pin 1 */
+    /* Pin 0: Render Bridge Input <- WaveRT Pin 1 */
     {
         0u, 0u, 0u,
         NULL,
@@ -1737,18 +2366,53 @@ static const PCPIN_DESCRIPTOR g_TopoPins[] = {
             NULL,
             { 0LL }
         }
+    },
+    /* Pin 2: Internal Microphone Physical Input */
+    {
+        0u, 0u, 0u,
+        NULL,
+        {
+            0u, NULL,
+            0u, NULL,
+            1u, g_PinDataRangePtrsAnalog,
+            KSPIN_DATAFLOW_IN,
+            KSPIN_COMMUNICATION_NONE,
+            &O1_KSNODETYPE_MICROPHONE,
+            NULL,
+            { 0LL }
+        }
+    },
+    /* Pin 3: Capture Bridge Output -> WaveRT Pin 3 */
+    {
+        0u, 0u, 0u,
+        NULL,
+        {
+            0u, NULL,
+            0u, NULL,
+            1u, g_PinDataRangePtrsAnalog,
+            KSPIN_DATAFLOW_OUT,
+            KSPIN_COMMUNICATION_NONE,
+            &O1_KSCATEGORY_AUDIO,
+            NULL,
+            { 0LL }
+        }
     }
 };
 
 static const PCNODE_DESCRIPTOR g_TopoNodes[] = {
-    { 0u, &g_TopoVolAutomation,  &O1_KSNODETYPE_VOLUME, &O1_KSAUDFNAME_MASTER_VOLUME },
-    { 0u, &g_TopoMuteAutomation, &O1_KSNODETYPE_MUTE,   &O1_KSAUDFNAME_MASTER_MUTE   }
+    { 0u, &g_TopoVolAutomation,  &O1_KSNODETYPE_VOLUME, &O1_KSAUDFNAME_MASTER_VOLUME }, /* Node 0 */
+    { 0u, &g_TopoMuteAutomation, &O1_KSNODETYPE_MUTE,   &O1_KSAUDFNAME_MASTER_MUTE   }, /* Node 1 */
+    { 0u, &g_TopoVolAutomation,  &O1_KSNODETYPE_VOLUME, &O1_KSAUDFNAME_MIC_VOLUME    }, /* Node 2 */
+    { 0u, &g_TopoMuteAutomation, &O1_KSNODETYPE_MUTE,   &O1_KSAUDFNAME_MIC_MUTE      }  /* Node 3 */
 };
 
 static const PCCONNECTION_DESCRIPTOR g_TopoConnections[] = {
-    { KSFILTER_NODE, 0u, 0u, 1u }, /* Pin 0 -> Volume In  */
-    { 0u, 0u, 1u, 1u },            /* Volume Out -> Mute In */
-    { 1u, 0u, KSFILTER_NODE, 1u }  /* Mute Out -> Speaker Pin 1 */
+    { KSFILTER_NODE, 0u, 0u, 1u }, /* Pin 0 -> Speaker Volume In  */
+    { 0u, 0u, 1u, 1u },            /* Speaker Volume Out -> Speaker Mute In */
+    { 1u, 0u, KSFILTER_NODE, 1u }, /* Speaker Mute Out -> Speaker Pin 1 */
+    { KSFILTER_NODE, 2u, 2u, 1u }, /* Mic Pin 2 -> Mic Volume In */
+    { 2u, 0u, 3u, 1u },            /* Mic Volume Out -> Mic Mute In */
+    { 3u, 0u, KSFILTER_NODE, 3u }  /* Mic Mute Out -> Capture Bridge Pin 3 */
 };
 
 static const GUID g_TopoCategories[] = {
@@ -1760,12 +2424,12 @@ static PCFILTER_DESCRIPTOR g_TopoFilterDesc = {
     0u,
     &g_TopoFilterAutomation,
     sizeof(PCPIN_DESCRIPTOR),
-    2u,
+    4u,
     g_TopoPins,
     sizeof(PCNODE_DESCRIPTOR),
-    2u,
+    4u,
     g_TopoNodes,
-    3u,
+    6u,
     g_TopoConnections,
     2u,
     g_TopoCategories
@@ -1868,8 +2532,10 @@ static void Pwr_PowerChangeState(PVOID This, POWER_STATE NewState) {
         v_hw_bringup_locked(e);
         (void)KeReleaseMutex(&e->hwLock, 0);
     } else {
+        if (e->activeCaptureStream) o1_stream_stop_pump(e->activeCaptureStream, 0);
         if (e->activeStream) o1_stream_stop_pump(e->activeStream, 0);
         (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        v_hw_cap_stop_locked(e);
         v_hw_stream_stop_locked(e);
         (void)KeReleaseMutex(&e->hwLock, 0);
     }
@@ -1960,8 +2626,12 @@ static NTSTATUS O1StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
         return st;
     }
 
-    /* 4. Connect WaveRT bridge output pin (1) -> Topology bridge input pin (0) */
+    /* 4. Connect WaveRT render bridge (1) -> Topology render bridge (0),
+     *    and Topology capture bridge (3) -> WaveRT capture bridge (3) */
     st = PcRegisterPhysicalConnection(DeviceObject, (PUNKNOWN)portWave, 1u, (PUNKNOWN)portTopo, 0u);
+    if (NT_SUCCESS(st)) {
+        st = PcRegisterPhysicalConnection(DeviceObject, (PUNKNOWN)portTopo, 3u, (PUNKNOWN)portWave, 3u);
+    }
 
     portTopo->lpVtbl->Release(portTopo);
     portWave->lpVtbl->Release(portWave);
@@ -1972,17 +2642,274 @@ static NTSTATUS O1AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physical
     return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, O1StartDevice, 4u, 0u);
 }
 
+/* =========================================================================
+ * Sideband Control Device (\Device\O1AudioViolin) for o1audioctl.exe
+ * ========================================================================= */
+
+static NTSTATUS O1ControlIoctl(PIRP Irp) {
+    IO_STACK_LOCATION *sl = Irp->Tail.Overlay.CurrentStackLocation;
+    ULONG code = sl->Parameters.DeviceIoControl.IoControlCode;
+    ULONG inLen = sl->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outLen = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID buf = Irp->AssociatedIrp.SystemBuffer;
+    O1AUDIO_ADAPTER *e = &g_adapter;
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = 0u;
+
+    if (code == IOCTL_O1AUD_PROBE) {
+        if (!buf || outLen < sizeof(O1AudProbeResult)) { st = STATUS_BUFFER_TOO_SMALL; goto done; }
+        O1AudProbeResult *r = (O1AudProbeResult *)buf;
+        v_memzero(r, sizeof(*r));
+        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        if (e->hwMapped) {
+            r->lpis_actrl_a0  = cb_mmio_rd32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_STATUS);
+            r->lpis_actrl_b0  = cb_mmio_rd32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_VOTE);
+            r->i2c0_clk_ok    = (uint32_t)v_enable_i2c_clk(e, 0u);
+            r->i2c1_clk_ok    = (uint32_t)v_enable_i2c_clk(e, 1u);
+            r->i2c0_comp_type = v_rd32(&e->i2c0, 0xFCu);
+            r->i2c1_comp_type = v_rd32(&e->i2c1, 0xFCu);
+            uint8_t mb[4] = { 0 };
+            v_spmi_lock(e);
+            r->mldo8_rc = o1v_spmi_read(&e->ops, O1V_SPMI_USID_MPMIC, O1V_SPMI_REG_MLDO8_EN, mb, 4u);
+            v_spmi_unlock(e);
+            r->mldo8_regs = (uint32_t)mb[0] | ((uint32_t)mb[1] << 8) | ((uint32_t)mb[2] << 16) | ((uint32_t)mb[3] << 24);
+            (void)o1v_cs35l43_probe_all(&e->ops, r);
+        }
+        (void)KeReleaseMutex(&e->hwLock, 0);
+        info = sizeof(O1AudProbeResult);
+    } else if (code == IOCTL_O1AUD_ADSP_BOOT) {
+        if (!buf || outLen < sizeof(O1AudBootResult)) { st = STATUS_BUFFER_TOO_SMALL; goto done; }
+        O1AudBootResult *r = (O1AudBootResult *)buf;
+        v_memzero(r, sizeof(*r));
+        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        if (e->hwMapped) {
+            r->pre_status_a0 = cb_mmio_rd32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_STATUS);
+            /* If TX doorbell is stuck (ADSP wedged), power-cycle ASP cleanly via VoteMng */
+            if (cb_mmio_rd32(e, O1V_BLK_IPC1_NS, O1V_IPCM_SEND(O1V_IPCM_TX_MBOX)) != 0u) {
+                uint32_t ack0 = 0u;
+                cb_mmio_wr32(e, O1V_BLK_IPC1_NS, O1V_IPCM_SEND(O1V_IPCM_TX_MBOX), 0u);
+                (void)o1v_vote_asp(&e->ops, 0u, &ack0);
+                cb_mmio_wr32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_VOTE, 0u);
+                v_delay_us(e, 30000u);
+                cb_mmio_wr32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_STATUS, 0u);
+            }
+            v_hw_bringup_locked(e);
+            r->post_status_a0 = cb_mmio_rd32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_STATUS);
+            r->ipc_tx_wr_idx  = cb_mmio_rd32(e, O1V_BLK_IPC_RING, O1V_IPC_TX_HDR_OFF + 0x0Cu);
+            r->ipc_rx_wr_idx  = cb_mmio_rd32(e, O1V_BLK_IPC_RING, O1V_IPC_RX_HDR_OFF + 0x0Cu);
+            r->ipc_rx_count   = cb_mmio_rd32(e, O1V_BLK_IPC_RING, O1V_IPC_RX_HDR_OFF + 0x08u);
+            r->ipcm_mis       = cb_mmio_rd32(e, O1V_BLK_IPC1_NS, O1V_IPCM_MIS(O1V_IPCM_RX_SRC_CHN));
+            r->ipcm_ris       = cb_mmio_rd32(e, O1V_BLK_IPC1_NS, O1V_IPCM_RIS(O1V_IPCM_RX_SRC_CHN));
+            r->rc             = e->hwReady ? 0 : -1;
+        } else {
+            r->rc = -2;
+        }
+        (void)KeReleaseMutex(&e->hwLock, 0);
+        info = sizeof(O1AudBootResult);
+    } else if (code == IOCTL_O1AUD_ADSP_PING) {
+        if (!buf || outLen < sizeof(O1AudPingResult)) { st = STATUS_BUFFER_TOO_SMALL; goto done; }
+        O1AudPingResult *r = (O1AudPingResult *)buf;
+        v_memzero(r, sizeof(*r));
+        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        if (e->hwMapped) {
+            r->rx_count_before = cb_mmio_rd32(e, O1V_BLK_IPC_RING, O1V_IPC_RX_HDR_OFF + 0x08u);
+            uint8_t ping[8] = { 0x08u, 0x00u, 0x01u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u };
+            r->rc = v_send_adsp_msg(e, ping, sizeof(ping));
+            r->tx_ack_ok = (r->rc == 0) ? 1u : 0u;
+            v_delay_us(e, 15000u);
+            uint32_t lastw[4] = { 0 };
+            (void)o1v_ipc_rx_drain(&e->ops, lastw);
+            for (int i = 0; i < 4; ++i) r->ipcm_rx_words[i] = lastw[i];
+            r->tx_count       = cb_mmio_rd32(e, O1V_BLK_IPC_RING, O1V_IPC_TX_HDR_OFF + 0x08u);
+            r->rx_count_after = cb_mmio_rd32(e, O1V_BLK_IPC_RING, O1V_IPC_RX_HDR_OFF + 0x08u);
+            r->rx_seen        = (r->rx_count_after > r->rx_count_before) ? 1u : 0u;
+            r->lpis_actrl_a0  = cb_mmio_rd32(e, O1V_BLK_LPIS_ACTRL, O1V_LPIS_ACTRL_ADSP_STATUS);
+        } else {
+            r->rc = -2;
+        }
+        (void)KeReleaseMutex(&e->hwLock, 0);
+        info = sizeof(O1AudPingResult);
+    } else if (code == IOCTL_O1AUD_MUTE_ALL) {
+        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        if (e->hwMapped) { o1v_cs35l43_mute_all(&e->ops); e->ampsPowered = 0; }
+        (void)KeReleaseMutex(&e->hwLock, 0);
+    } else if (code == IOCTL_O1AUD_GET_LOG) {
+        if (!buf || outLen < 2u) { st = STATUS_BUFFER_TOO_SMALL; goto done; }
+        ULONG n = e->logLen;
+        if (n + 1u > outLen) n = outLen - 1u;
+        v_memcpy(buf, e->logBuf, n);
+        ((char *)buf)[n] = '\0';
+        info = n + 1u;
+    } else if (code == IOCTL_O1AUD_MIC_STATUS) {
+        if (!buf || outLen < sizeof(O1AudMicStatusResult)) { st = STATUS_BUFFER_TOO_SMALL; goto done; }
+        O1AudMicStatusResult *r = (O1AudMicStatusResult *)buf;
+        v_memzero(r, sizeof(*r));
+        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        r->codec_probed   = (uint32_t)e->micProbed;
+        r->codec_ready    = (uint32_t)e->micReady;
+        r->codec_active   = (uint32_t)e->micActive;
+        r->codec_devid    = (uint32_t)e->micDevId;
+        r->i2c2_clk_ok    = e->i2c2ClkOk;
+        r->i2c2_comp_type = e->i2c2CompType;
+        r->ffa_pin227_rc  = e->ffaPin227Rc;
+        r->ffa_pin228_rc  = e->ffaPin228Rc;
+        r->cap_active     = (uint32_t)e->capStreaming;
+        r->cap_ring_pa    = e->adspCapDdrPa;
+        r->cap_periods_rx = e->capPeriodsRx;
+        r->cap_peak_abs   = e->capPeakAbs;
+        r->cap_rms        = e->capRms;
+        r->mic_vol_q16    = (a_load32(&e->micVolFixed[0]) / 2) + (a_load32(&e->micVolFixed[1]) / 2);
+        r->mic_muted      = (uint32_t)(a_load32(&e->micMuted) ? 1u : 0u);
+        r->last_err       = e->micLastErr;
+        if (e->hwMapped && e->adspCapDdrVa) {
+            r->cap_hdr_rptr = *(const volatile uint32_t *)(e->adspCapDdrVa + 0x00u);
+            r->cap_hdr_wptr = *(const volatile uint32_t *)(e->adspCapDdrVa + 0x04u);
+        }
+        if (e->hwMapped && e->i2c2.va && e->micProbed) {
+            o1v_cs47l92_read_status(&e->ops, r);
+        }
+        (void)KeReleaseMutex(&e->hwLock, 0);
+        info = sizeof(O1AudMicStatusResult);
+    } else if (code == IOCTL_O1AUD_MIC_CAPTURE) {
+        if (!buf || outLen < sizeof(O1AudMicCaptureHeader)) { st = STATUS_BUFFER_TOO_SMALL; goto done; }
+        uint32_t dur_ms = 1000u, ch = 2u;
+        if (inLen >= sizeof(O1AudMicCaptureReq)) {
+            const O1AudMicCaptureReq *req = (const O1AudMicCaptureReq *)buf;
+            dur_ms = req->duration_ms;
+            ch     = req->channels;
+        }
+        if (dur_ms < 100u) dur_ms = 100u;
+        if (dur_ms > O1AUD_MIC_CAP_MAX_MS) dur_ms = O1AUD_MIC_CAP_MAX_MS;
+        if (ch != 1u && ch != 2u) ch = 2u;
+
+        uint32_t periods_want = (dur_ms + 19u) / 20u;
+        uint32_t bytes_per_period = O1A_ADSP_PERIOD_FRAMES * ch * 2u;
+        uint32_t max_pcm = outLen - (uint32_t)sizeof(O1AudMicCaptureHeader);
+        if (periods_want * bytes_per_period > max_pcm) {
+            periods_want = max_pcm / bytes_per_period;
+        }
+
+        O1AudMicCaptureHeader *hdr = (O1AudMicCaptureHeader *)buf;
+        v_memzero(hdr, sizeof(*hdr));
+        hdr->sample_rate     = O1A_SAMPLE_RATE;
+        hdr->channels        = ch;
+        hdr->bits_per_sample = 16u;
+
+        (void)KeWaitForSingleObject(&e->hwLock, 0, 0, 0, NULL);
+        if (!e->hwMapped || !e->adspCapDdrVa) {
+            hdr->rc = -1;
+        } else if (e->activeCaptureStream && a_load32(&e->activeCaptureStream->streamRunning)) {
+            hdr->rc = -2; /* WASAPI capture active */
+        } else {
+            int rc = v_hw_cap_start_locked(e, &hdr->startup_ack, &hdr->start_ack);
+            hdr->rc = rc;
+            if (rc == 0 && periods_want > 0u) {
+                uint8_t *pcmDst = (uint8_t *)(hdr + 1);
+                uint32_t rd_p = 0u, got_p = 0u, peak_all = 0u;
+                uint64_t rms_acc = 0u;
+                int16_t tmp_s16[O1A_ADSP_PERIOD_FRAMES * 2u];
+
+                for (uint32_t wait_ms = 0u; got_p < periods_want && wait_ms < (dur_ms + 1500u); wait_ms += 10u) {
+                    v_delay_us(e, 10000u);
+                    __asm__ volatile("dsb ld" ::: "memory");
+                    uint32_t wptr = *(const volatile uint32_t *)(e->adspCapDdrVa + 0x04u);
+                    while (rd_p != wptr && got_p < periods_want) {
+                        uint32_t slot = rd_p % O1A_ADSP_PERIODS;
+                        const volatile uint32_t *src = (const volatile uint32_t *)(e->adspCapDdrVa + 0x20u + slot * O1A_ADSP_PERIOD_BYTES);
+                        uint32_t *dst32 = (uint32_t *)tmp_s16;
+                        for (uint32_t k = 0; k < O1A_ADSP_PERIOD_BYTES / 4u; ++k) dst32[k] = src[k];
+                        rd_p++;
+                        *(volatile uint32_t *)(e->adspCapDdrVa + 0x00u) = rd_p + O1A_ADSP_PERIODS;
+                        __asm__ volatile("dsb sy" ::: "memory");
+
+                        uint32_t pk = 0u, rms = 0u;
+                        (void)o1v_capture_convert_pcm(tmp_s16, O1A_ADSP_PERIOD_FRAMES,
+                                                      pcmDst + got_p * bytes_per_period,
+                                                      bytes_per_period, 0u, ch, 16u, 32768u, 0,
+                                                      &pk, &rms);
+                        if (pk > peak_all) peak_all = pk;
+                        rms_acc += rms;
+                        got_p++;
+                        e->capPeriodsRx++;
+                    }
+                    (void)o1v_ipc_rx_drain(&e->ops, NULL);
+                }
+                hdr->periods_captured = got_p;
+                hdr->data_bytes       = got_p * bytes_per_period;
+                hdr->peak_abs         = peak_all;
+                hdr->rms              = (got_p > 0u) ? (uint32_t)(rms_acc / got_p) : 0u;
+                e->capPeakAbs         = hdr->peak_abs;
+                e->capRms             = hdr->rms;
+            }
+            v_hw_cap_stop_locked(e);
+            hdr->stop_ack = 1u;
+        }
+        (void)KeReleaseMutex(&e->hwLock, 0);
+        info = sizeof(O1AudMicCaptureHeader) + hdr->data_bytes;
+    } else {
+        st = STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+done:
+    Irp->IoStatus.Status      = st;
+    Irp->IoStatus.Information = info;
+    IofCompleteRequest(Irp, IO_NO_INCREMENT);
+    return st;
+}
+
+static NTSTATUS O1CreateDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == g_controlDo) {
+        Irp->IoStatus.Status      = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0u;
+        IofCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    return g_origCreateDispatch ? g_origCreateDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
+}
+
+static NTSTATUS O1CloseDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == g_controlDo) {
+        Irp->IoStatus.Status      = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0u;
+        IofCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    return g_origCloseDispatch ? g_origCloseDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
+}
+
+static NTSTATUS O1IoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == g_controlDo) {
+        return O1ControlIoctl(Irp);
+    }
+    return g_origIoctlDispatch ? g_origIoctlDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
+}
+
 static NTSTATUS O1PnpDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
-    /* Read IO_STACK_LOCATION->MinorFunction (IRP + 0xB8 -> CurrentStackLocation, byte +1) */
+    if (DeviceObject == g_controlDo) {
+        Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        Irp->IoStatus.Information = 0u;
+        IofCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_NOT_SUPPORTED;
+    }
     const uint8_t *irpBytes = (const uint8_t *)Irp;
     const uint8_t *sl = *(const uint8_t * const *)(irpBytes + 0xB8u);
     uint8_t mn = sl ? sl[1] : 0xFFu;
 
     if (mn == IRP_MN_REMOVE_DEVICE || mn == IRP_MN_SURPRISE_REMOVAL || mn == IRP_MN_STOP_DEVICE) {
+        if (g_adapter.activeCaptureStream) {
+            o1_stream_stop_pump(g_adapter.activeCaptureStream, 1);
+        }
         if (g_adapter.activeStream) {
             o1_stream_stop_pump(g_adapter.activeStream, 1);
         }
         v_hw_cleanup(&g_adapter);
+        if (mn == IRP_MN_REMOVE_DEVICE && g_controlDo) {
+            UNICODE_STRING dosName;
+            RtlInitUnicodeString(&dosName, O1AUD_DOS_DEVICE_NAME_W);
+            (void)IoDeleteSymbolicLink(&dosName);
+            IoDeleteDevice(g_controlDo);
+            g_controlDo = NULL;
+        }
     }
     return g_origPnpDispatch ? g_origPnpDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
 }
@@ -1990,6 +2917,9 @@ static NTSTATUS O1PnpDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 static NTSTATUS O1ShutdownDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (g_adapter.hwMapped) {
         o1v_cs35l43_mute_all(&g_adapter.ops);
+        if (g_adapter.micActive && g_adapter.micReady) {
+            (void)o1v_cs47l92_stop_mic(&g_adapter.ops);
+        }
     }
     return g_origShutdownDispatch ? g_origShutdownDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
 }
@@ -2001,14 +2931,40 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_adapter.winVolFixed[1] = O1A_VOL_DEFAULT_FIXED;
     g_adapter.muted          = 0;
     g_adapter.volDirty       = 0;
+    g_adapter.micVolFixed[0] = O1A_MIC_VOL_DEFAULT;
+    g_adapter.micVolFixed[1] = O1A_MIC_VOL_DEFAULT;
+    g_adapter.micMuted       = 0;
+    g_adapter.micVolDirty    = 0;
 
     NTSTATUS st = PcInitializeAdapterDriver(DriverObject, RegistryPath, O1AddDevice);
     if (NT_SUCCESS(st)) {
-        g_origPnpDispatch                       = DriverObject->MajorFunction[IRP_MJ_PNP];
-        g_origShutdownDispatch                  = DriverObject->MajorFunction[IRP_MJ_SHUTDOWN];
-        DriverObject->MajorFunction[IRP_MJ_PNP] = O1PnpDispatch;
+        g_origCreateDispatch   = DriverObject->MajorFunction[IRP_MJ_CREATE];
+        g_origCloseDispatch    = DriverObject->MajorFunction[IRP_MJ_CLOSE];
+        g_origIoctlDispatch    = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+        g_origPnpDispatch      = DriverObject->MajorFunction[IRP_MJ_PNP];
+        g_origShutdownDispatch = DriverObject->MajorFunction[IRP_MJ_SHUTDOWN];
+
+        DriverObject->MajorFunction[IRP_MJ_CREATE]         = O1CreateDispatch;
+        DriverObject->MajorFunction[IRP_MJ_CLOSE]          = O1CloseDispatch;
+        DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = O1IoctlDispatch;
+        DriverObject->MajorFunction[IRP_MJ_PNP]            = O1PnpDispatch;
         if (g_origShutdownDispatch) {
             DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = O1ShutdownDispatch;
+        }
+
+        /* Best-effort sideband control device for o1audioctl.exe */
+        UNICODE_STRING devName, dosName;
+        RtlInitUnicodeString(&devName, O1AUD_NT_DEVICE_NAME_W);
+        RtlInitUnicodeString(&dosName, O1AUD_DOS_DEVICE_NAME_W);
+        PDEVICE_OBJECT cdo = NULL;
+        if (NT_SUCCESS(IoCreateDevice(DriverObject, 0u, &devName, FILE_DEVICE_UNKNOWN, 0u, 0u, &cdo)) && cdo) {
+            cdo->Flags |= DO_BUFFERED_IO;
+            cdo->Flags &= ~DO_DEVICE_INITIALIZING;
+            if (NT_SUCCESS(IoCreateSymbolicLink(&dosName, &devName))) {
+                g_controlDo = cdo;
+            } else {
+                IoDeleteDevice(cdo);
+            }
         }
     }
     return st;

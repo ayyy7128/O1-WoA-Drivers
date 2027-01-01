@@ -1,0 +1,64 @@
+; XRING O1 Magnetic Hall Cover Sensor HID Minidriver (Lid Close/Open & Table Mode)
+; Target: Xiaomi Pad 7S Pro (violin / O81A, XRING O1)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = o1hall.cat
+DriverVer   = 12/28/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Hall.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1hall.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1HallModels,NTarm64
+
+[O1HallModels.NTarm64]
+%O1Hall.DeviceDesc% = O1Hall_Install, ACPI\XRNG0D01
+
+[O1Hall_Install.NT]
+CopyFiles = O1Hall.CopyFiles
+
+[O1Hall.CopyFiles]
+o1hall.sys,,,0x100
+
+[O1Hall_Install.NT.HW]
+AddReg = O1Hall.HW.AddReg
+
+[O1Hall.HW.AddReg]
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+
+[O1Hall_Install.NT.Services]
+AddService = o1hall, 0x00000002, O1Hall.Service
+
+[O1Hall.Service]
+DisplayName    = %O1Hall.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1hall.sys
+LoadOrderGroup = Extended Base
+AddReg         = O1Hall.Service.AddReg
+
+[O1Hall.Service.AddReg]
+; CloseAction: 0=None (monitor only), 1=Win+L Lock (default), 2=System Sleep (HID 0x82)
+HKR,"Parameters","CloseAction",0x00010001,1
+HKR,"Parameters","WakeOnOpen",0x00010001,1
+HKR,"Parameters","IgnoreWhenTable",0x00010001,1
+HKR,"Parameters","DebounceMs",0x00010001,80
+
+[Strings]
+ProviderName       = "XRING O1 WoA"
+MfgName            = "Xiaomi / XRING O1"
+DiskName           = "XRING O1 Hall Sensor Driver Disk"
+O1Hall.DeviceDesc  = "Xiaomi Pad 7S Pro Magnetic Hall Cover Sensor (XRING O1)"
+O1Hall.ServiceDesc = "XRING O1 LPIS GPIO Hall Cover HID Minidriver"

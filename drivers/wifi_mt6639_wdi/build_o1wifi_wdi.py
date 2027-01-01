@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, host-test, verify (0-SIMD/reloc/imports/PRJ-060), and optionally sign violin o1wifi_wdi v1.0.2.8."""
+"""Build, host-test, verify (0-SIMD/reloc/imports/PRJ-060), and optionally sign violin o1wifi_wdi v1.0.2.13."""
 import hashlib
 import os
 import re
@@ -110,7 +110,7 @@ def gate_invariants() -> None:
     inf = SRC_INF.read_text(encoding="utf-8")
     assert not re.search(r"0xE9C6[4-9A-Fa-f][0-9A-Fa-f]{3}", txt, re.IGNORECASE), "Gate 6 FAIL: forbidden NPU Secure CRG"
     assert not re.search(r"0xEC001[8-9A-Fa-f][0-9A-Fa-f]{2}", txt, re.IGNORECASE), "Gate 6 FAIL: forbidden PERI_CRG >= 0x800"
-    assert "12/27/2026,1.0.2.8" in inf, "INF DriverVer not 1.0.2.8"
+    assert "12/30/2026,1.0.2.13" in inf, "INF DriverVer not 1.0.2.13"
     assert "Include         = netvwifibus.inf" in inf and "Needs           = VWiFiBus" in inf, "Missing VWiFiBus Include/Needs"
     assert "*IfType         = 71" in inf and "*MediaType      = 16" in inf and "*PhysicalMediaType = 9" in inf, "Missing Native802_11 INF types"
     assert "o1wifi_wdi.log" in txt and "ZwFlushBuffersFile" in txt, "Missing FILE_WRITE_THROUGH + ZwFlushBuffersFile WDI log"

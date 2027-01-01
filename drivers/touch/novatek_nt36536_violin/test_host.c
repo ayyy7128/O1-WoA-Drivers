@@ -200,38 +200,59 @@ static void test_thp_decode(void)
     int16_t gv = (int16_t)(10000 + (int)(g1 % 5) + 256);
     mat[g1 * 2u] = (uint8_t)(gv & 0xFF); mat[g1 * 2u + 1u] = (uint8_t)((gv >> 8) & 0xFF);
     assert(o1_nvt_thp_decode(&tr, mat, 60u, 40u, &f) == 0);
-    /* Real 2-finger multi-cell clusters (center + neighbor) */
+    /* Real 2-finger positive-delta clusters (3x3 >=3 cells >=45, sum >=280) */
     for (unsigned i = 0; i < 2400u; ++i) {
         int16_t v = (int16_t)(10000 + (int)(i % 5));
         mat[i * 2u] = (uint8_t)(v & 0xFF);
         mat[i * 2u + 1u] = (uint8_t)((v >> 8) & 0xFF);
     }
-    unsigned p1 = 20u * 60u + 30u, p1n = 20u * 60u + 31u;
-    unsigned p2 = 10u * 60u + 10u, p2n = 11u * 60u + 10u;
-    int16_t v1 = (int16_t)(10000 + (int)(p1 % 5) - 600);
-    int16_t v1n = (int16_t)(10000 + (int)(p1n % 5) - 200);
-    int16_t v2 = (int16_t)(10000 + (int)(p2 % 5) - 400);
-    int16_t v2n = (int16_t)(10000 + (int)(p2n % 5) - 180);
+    unsigned p1 = 20u * 60u + 30u, p1n = 20u * 60u + 31u, p1m = 21u * 60u + 30u;
+    unsigned p2 = 10u * 60u + 10u, p2n = 11u * 60u + 10u, p2m = 10u * 60u + 11u;
+    int16_t v1 = (int16_t)(10000 + (int)(p1 % 5) + 600);
+    int16_t v1n = (int16_t)(10000 + (int)(p1n % 5) + 200);
+    int16_t v1m = (int16_t)(10000 + (int)(p1m % 5) + 150);
+    int16_t v2 = (int16_t)(10000 + (int)(p2 % 5) + 400);
+    int16_t v2n = (int16_t)(10000 + (int)(p2n % 5) + 180);
+    int16_t v2m = (int16_t)(10000 + (int)(p2m % 5) + 120);
     mat[p1 * 2u] = (uint8_t)(v1 & 0xFF); mat[p1 * 2u + 1u] = (uint8_t)((v1 >> 8) & 0xFF);
     mat[p1n * 2u] = (uint8_t)(v1n & 0xFF); mat[p1n * 2u + 1u] = (uint8_t)((v1n >> 8) & 0xFF);
+    mat[p1m * 2u] = (uint8_t)(v1m & 0xFF); mat[p1m * 2u + 1u] = (uint8_t)((v1m >> 8) & 0xFF);
     mat[p2 * 2u] = (uint8_t)(v2 & 0xFF); mat[p2 * 2u + 1u] = (uint8_t)((v2 >> 8) & 0xFF);
     mat[p2n * 2u] = (uint8_t)(v2n & 0xFF); mat[p2n * 2u + 1u] = (uint8_t)((v2n >> 8) & 0xFF);
+    mat[p2m * 2u] = (uint8_t)(v2m & 0xFF); mat[p2m * 2u + 1u] = (uint8_t)((v2m >> 8) & 0xFF);
     assert(o1_nvt_thp_decode(&tr, mat, 60u, 40u, &f) == 1);
     assert(f.touch_num == 2);
     assert(f.contact[0].down == 1 && f.contact[1].down == 1);
     /* Verify Y-axis inversion: row=10 -> high Y (> 20000) */
     assert(f.contact[1].y > 20000u);
-    /* Release frame returns 1 with touch_num == 0 */
+
+    /* Large-area palm / cover press (>140 active cells) must cleanly release active fingers! */
     for (unsigned i = 0; i < 2400u; ++i) {
-        int16_t v = (int16_t)(10000 + (int)(i % 5));
+        int16_t v = (int16_t)(10000 + (int)(i % 5) + ((i < 300u) ? 250 : 0));
         mat[i * 2u] = (uint8_t)(v & 0xFF);
         mat[i * 2u + 1u] = (uint8_t)((v >> 8) & 0xFF);
     }
     assert(o1_nvt_thp_decode(&tr, mat, 60u, 40u, &f) == 1);
     assert(f.touch_num == 0);
-    /* Next idle frame returns 0 */
+    assert(tr.palm_drops >= 1u);
+    /* Subsequent palm frame stays idle (0), no runaway ghost touches */
     assert(o1_nvt_thp_decode(&tr, mat, 60u, 40u, &f) == 0);
-    printf("[PASS] THP decode: 60x40 calibration, 2-finger negative-delta centroid & clean release\n");
+
+    /* Negative-delta trough (baseline drop after cover/cable lift) must NOT invert into ghost touches! */
+    for (unsigned i = 0; i < 2400u; ++i) {
+        int16_t v = (int16_t)(10000 + (int)(i % 5) - ((i == p1 || i == p1n || i == p1m) ? 350 : 0));
+        mat[i * 2u] = (uint8_t)(v & 0xFF);
+        mat[i * 2u + 1u] = (uint8_t)((v >> 8) & 0xFF);
+    }
+    assert(o1_nvt_thp_decode(&tr, mat, 60u, 40u, &f) == 0);
+    /* Weak cable-brush ripple (pk=110 < 140) must be rejected */
+    for (unsigned i = 0; i < 2400u; ++i) {
+        int16_t v = (int16_t)(10000 + (int)(i % 5) + ((i == p2 || i == p2n || i == p2m) ? 110 : 0));
+        mat[i * 2u] = (uint8_t)(v & 0xFF);
+        mat[i * 2u + 1u] = (uint8_t)((v >> 8) & 0xFF);
+    }
+    assert(o1_nvt_thp_decode(&tr, mat, 60u, 40u, &f) == 0);
+    printf("[PASS] THP decode: 60x40 calibration, 2-finger centroid, palm/cover/negative/cable rejection\n");
 }
 
 int main(void)

@@ -16,6 +16,12 @@ typedef struct {
     uint32_t spmi_data0;
     uint32_t mute_writes;
     uint32_t irq_mask_writes;
+    /* CS47L92 mock registers + LPIS_IOM/LPIS_ACTRL tracking */
+    uint16_t cs47_regs[0x2000];
+    uint32_t cs47_wr_count;
+    uint32_t cs47_reset_pulses;
+    uint32_t lpis_iom[0x200];
+    uint32_t lms_crg[0x200];
 } MockHw;
 
 static uint32_t m_rd32(void *ctx, O1VBlk blk, uint32_t off) {
@@ -50,7 +56,38 @@ static void m_wr32(void *ctx, O1VBlk blk, uint32_t off, uint32_t val) {
         m->ring[off / 4] = val;
     } else if (blk == O1V_BLK_IPC1_NS) {
         m->ipcm[off / 4] = val;
+    } else if (blk == O1V_BLK_LPIS_IOM) {
+        m->lpis_iom[off / 4] = val;
+    } else if (blk == O1V_BLK_LMS_CRG) {
+        m->lms_crg[off / 4] = val;
     }
+}
+
+static int m_i2c_rd16(void *ctx, uint8_t bus, uint8_t addr7, uint32_t reg32, uint16_t *out) {
+    MockHw *m = (MockHw *)ctx;
+    assert(bus == 2u && addr7 == O1V_I2C2_CS47L92_ADDR);
+    assert(o1v_i2c_allowed(bus, addr7));
+    if (reg32 == CS47L92_REG_SOFTWARE_RESET) *out = CS47L92_DEVID_EXPECTED;
+    else if (reg32 == CS47L92_REG_IRQ1_RAW_STATUS_1) *out = 0x0080u; /* BOOT_DONE */
+    else if (reg32 == CS47L92_REG_IRQ1_RAW_STATUS_2) *out = 0x0100u; /* FLL1_LOCK_STS */
+    else if (reg32 < 0x2000u) *out = m->cs47_regs[reg32];
+    else *out = 0u;
+    return 0;
+}
+
+static int m_i2c_wr16(void *ctx, uint8_t bus, uint8_t addr7, uint32_t reg32, uint16_t val) {
+    MockHw *m = (MockHw *)ctx;
+    assert(bus == 2u && addr7 == O1V_I2C2_CS47L92_ADDR);
+    assert(o1v_i2c_allowed(bus, addr7));
+    if (reg32 < 0x2000u) m->cs47_regs[reg32] = val;
+    m->cs47_wr_count++;
+    return 0;
+}
+
+static int m_gpio_set(void *ctx, uint32_t gpio, int high) {
+    MockHw *m = (MockHw *)ctx;
+    if (gpio == O1V_GPIO_CS47L92_RESET && high) m->cs47_reset_pulses++;
+    return 0;
 }
 
 static int m_i2c_rd(void *ctx, uint8_t bus, uint8_t addr7, uint32_t reg32, uint32_t *out) {
@@ -86,7 +123,8 @@ int main(void) {
     assert(o1v_i2c_allowed(0, 0x40) == 1);
     assert(o1v_i2c_allowed(1, 0x42) == 1);
     assert(o1v_i2c_allowed(0, 0x43) == 0); /* forbidden */
-    assert(o1v_i2c_allowed(2, 0x1A) == 0);
+    assert(o1v_i2c_allowed(2, 0x1A) == 1); /* CS47L92 on dw_i2c2 allowed */
+    assert(o1v_i2c_allowed(2, 0x1B) == 0); /* forbidden */
     assert(o1v_i2c_allowed(13, 0x42) == 0);
 
     /* 3. SPMI NS fence */
@@ -98,7 +136,7 @@ int main(void) {
     hw.vote_ack = (1u << O1V_VM_M1_CH_ASP);
     hw.spmi_data0 = 0x00001201u;
 
-    O1VOps ops = { &hw, m_rd32, m_wr32, m_i2c_rd, m_i2c_wr, NULL, m_delay };
+    O1VOps ops = { &hw, m_rd32, m_wr32, m_i2c_rd, m_i2c_wr, m_gpio_set, m_delay, m_i2c_rd16, m_i2c_wr16, NULL };
 
     /* 4. SPMI mldo8 read */
     uint8_t mbuf[4] = { 0 };
@@ -165,6 +203,85 @@ int main(void) {
     assert(o1_is_iunknown(&O1_CLSID_PortWaveRT) == 0);
     assert(o1v_cs35l43_encode_safe_vol(0) == o1v_cs35l43_encode_safe_vol(-72)); /* hard ceiling <= -9.0 dB */
 
-    printf("ALL violin audio core + PortCls ABI unit tests PASSED (10/10 groups)!\n");
+    /* 11. MCLK1 (CDC_CLK on LMS_CRG 0xE0000000) + I2S9/TDM9 PRJ-060 safe pinmux & clock enable */
+    assert(o1v_mmio_offset_safe(O1V_BLK_LPIS_IOM, O1V_LPIS_IOM_CDC_CLK) == 1);
+    assert(o1v_mmio_offset_safe(O1V_BLK_LPIS_IOM, O1V_LPIS_IOM_I2S9_BASE + 12u) == 1);
+    assert(o1v_mmio_offset_safe(O1V_BLK_LMS_CRG,  O1V_LMS_CRG_CLK_CODEC_GT) == 1);
+    assert(o1v_mmio_offset_safe(O1V_BLK_LMS_CRG,  0x800u) == 0);
+    o1v_enable_mclk1_and_i2s9(&ops);
+    assert(hw.lpis_iom[O1V_LPIS_IOM_CDC_CLK / 4] == 1u);
+    assert(hw.lpis_iom[O1V_LPIS_IOM_I2S9_BASE / 4] == 2u);
+    assert(hw.lpis_iom[(O1V_LPIS_IOM_I2S9_BASE + 12u) / 4] == 2u);
+    assert(hw.lms_crg[O1V_LMS_CRG_CLK_CODEC_MUX / 4] == 0x00C000C0u);
+    assert(hw.lms_crg[O1V_LMS_CRG_CLK_CODEC_GT / 4] == 0xBF00A700u);
+    assert(hw.lms_crg[O1V_LMS_CRG_CLK_CODEC / 4] == 0x00000400u);
+
+    /* 12. CS47L92 probe/init + FLL1/SYSCLK/AIF1TX + start/stop + volume/mute */
+    uint16_t devid = 0u, boot_raw = 0u;
+    assert(o1v_cs47l92_probe_init(&ops, &devid, &boot_raw) == 0);
+    assert(devid == CS47L92_DEVID_EXPECTED);
+    assert((boot_raw & 0x0080u) != 0u);
+    assert(hw.cs47_reset_pulses == 1u);
+    assert(hw.cs47_regs[CS47L92_REG_MIC_CHARGE_PUMP_CTL] == 0x0005u);
+    assert((hw.cs47_regs[CS47L92_REG_MIC_CHARGE_PUMP_1] & 0x07E0u) == 0x0400u);
+    assert((hw.cs47_regs[CS47L92_REG_GPIO5_CTRL_1] & 0x63FFu) == 0x6000u);
+    assert((hw.cs47_regs[CS47L92_REG_GPIO6_CTRL_1] & 0x63FFu) == 0x6000u);
+    assert((hw.cs47_regs[CS47L92_REG_GPIO7_CTRL_1] & 0x63FFu) == 0x6000u);
+    assert((hw.cs47_regs[CS47L92_REG_GPIO8_CTRL_1] & 0x63FFu) == 0x6000u);
+    assert(hw.cs47_regs[CS47L92_REG_FLL1_CONTROL_1] == 0x0001u);
+    assert(hw.cs47_regs[CS47L92_REG_FLL1_CONTROL_2] == 0x8004u);
+    assert(hw.cs47_regs[CS47L92_REG_FLL1_CONTROL_11] == 0x0011u);
+    assert(hw.cs47_regs[CS47L92_REG_FLL1_CONTROL_8] == 0x21F0u);
+    assert(hw.cs47_regs[CS47L92_REG_SYSTEM_CLOCK_1] == 0x0444u);
+    assert(hw.cs47_regs[CS47L92_REG_SAMPLE_RATE_1]  == 0x0003u);
+    assert(hw.cs47_regs[CS47L92_REG_AIF1_FRAME_CTRL_1] == 0x1020u);
+    assert(hw.cs47_regs[CS47L92_REG_AIF1TX1_IN1_SRC] == CS47L92_MIXER_SRC_IN2L);
+    assert(hw.cs47_regs[CS47L92_REG_AIF1TX2_IN1_SRC] == CS47L92_MIXER_SRC_IN1L);
+    assert(hw.cs47_regs[CS47L92_REG_AIF1TX4_IN1_SRC] == CS47L92_MIXER_SRC_IN1R);
+    assert(o1v_cs47l92_start_mic(&ops, 0, 0) == 0);
+    assert(hw.cs47_regs[CS47L92_REG_INPUT_ENABLES] == 0x000Fu);
+    assert(hw.cs47_regs[CS47L92_REG_AIF1_TX_ENABLES] == 0x000Fu);
+    assert(hw.cs47_regs[CS47L92_REG_ADC_DIG_VOL_1L] == 0x0280u); /* 0 dB */
+    assert(o1v_cs47l92_set_mic_vol_mute(&ops, 0, 1) == 0);
+    assert(hw.cs47_regs[CS47L92_REG_ADC_DIG_VOL_1L] == 0x0300u); /* muted */
+    assert(o1v_cs47l92_stop_mic(&ops) == 0);
+    assert(hw.cs47_regs[CS47L92_REG_AIF1_TX_ENABLES] == 0x0000u);
+
+    /* 13. ADSP Capture IPC packet builders (XR_media0 <- XR_TDM9_TX, UL @ p+0x0C) */
+    uint8_t cap_up[129];
+    o1v_build_capture_startup(cap_up, 0x492A0000u, 0x492A0020u, 3840u, 8u);
+    assert(cap_up[0] == 0x01u && cap_up[1] == 0x00u && cap_up[2] == 0x00u);
+    assert(cap_up[4] == 0x81u && cap_up[5] == 0x00u);
+    assert(cap_up[13] == 2u && cap_up[14] == 16u);
+    assert(cap_up[0x1Du + 0] == 0x00u && cap_up[0x1Du + 1] == 0x02u); /* bit 9 = TDM9_TX */
+    assert(cap_up[0x1Du + 10] == 4u && cap_up[0x1Du + 11] == 16u);
+    assert(cap_up[0x1Du + 0x0Cu + 0] == 0x09u && cap_up[0x1Du + 0x0Cu + 1] == 0x00u);
+    assert(cap_up[0x1Du + 0x0Cu + 2] == 0x09u && cap_up[0x1Du + 0x0Cu + 3] == 0x01u);
+    assert(cap_up[0x1Du + 0x20u] == 0x00u);
+    uint8_t cap_cmd[8];
+    o1v_build_capture_cmd8(cap_cmd, 3u, 3u);
+    assert(cap_cmd[0] == 0x01u && cap_cmd[1] == 0x00u && cap_cmd[2] == 3u && cap_cmd[3] == 3u);
+
+    /* 14. Pure-integer PCM capture converter (16/24/32-bit, mono/stereo, mute, wraparound, peak/RMS) */
+    int16_t src_s16[8] = { 1000, -1000, 2000, 2000, -4000, 4000, 8000, -8000 };
+    uint8_t ring16[16];
+    memset(ring16, 0, sizeof(ring16));
+    uint32_t pk = 0u, rms = 0u;
+    /* Start at offset 12 so 4 stereo 16-bit frames (16 bytes) wrap around! */
+    uint32_t next_pos = o1v_capture_convert_pcm(src_s16, 4u, ring16, 16u, 12u, 2u, 16u, 32768u, 0, &pk, &rms);
+    assert(next_pos == 12u);
+    assert(pk == 8000u && rms > 4000u && rms < 5000u);
+    assert((int16_t)(ring16[12] | ((uint16_t)ring16[13] << 8)) == 1000);
+    assert((int16_t)(ring16[14] | ((uint16_t)ring16[15] << 8)) == -1000);
+    assert((int16_t)(ring16[0]  | ((uint16_t)ring16[1]  << 8)) == 2000);
+
+    /* Mono 32-bit + mute check */
+    uint8_t ring32[16];
+    memset(ring32, 0xAA, sizeof(ring32));
+    next_pos = o1v_capture_convert_pcm(src_s16, 4u, ring32, 16u, 0u, 1u, 32u, 32768u, 1, &pk, &rms);
+    assert(next_pos == 0u && pk == 0u && rms == 0u);
+    for (int i = 0; i < 16; ++i) assert(ring32[i] == 0u);
+
+    printf("ALL violin audio core + CS47L92 capture + PortCls ABI unit tests PASSED (14/14 groups)!\n");
     return 0;
 }

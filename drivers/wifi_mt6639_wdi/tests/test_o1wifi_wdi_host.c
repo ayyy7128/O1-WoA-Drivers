@@ -1430,6 +1430,60 @@ static void suite_12_v1028_5ghz_coldboot_dhcp_fixes(void)
     }
 }
 
+static void suite_13_v10210_coex_coldboot_stall_recovery(void)
+{
+    t_puts("[Suite 13] v1.0.2.10 MT6639 Cold-Boot BT-WiFi Coex Stall Recovery\r\n");
+
+    /* A. eid=0x91 b30 classification against real tablet captures */
+    CHECK(o1w_coex_b30_is_degraded(0x00010100U), "0x10100 (Connect #1 stalled) is degraded");
+    CHECK(!o1w_coex_b30_is_normal(0x00010100U), "0x10100 is not normal");
+
+    CHECK(!o1w_coex_b30_is_degraded(0x00010108U), "0x10108 (transitional) is not degraded");
+    CHECK(!o1w_coex_b30_is_normal(0x00010108U), "0x10108 (transitional) is not normal");
+
+    CHECK(!o1w_coex_b30_is_degraded(0x00010008U), "0x10008 (Connect #2/#3 healthy) is not degraded");
+    CHECK(o1w_coex_b30_is_normal(0x00010008U), "0x10008 is normal");
+
+    CHECK(!o1w_coex_b30_is_degraded(0x00000000U), "0x00000 (BT OFF) is not degraded");
+    CHECK(!o1w_coex_b30_is_normal(0x00000000U), "0x00000 (BT OFF) is not normal");
+
+    /* B. In-place BSS refresh trigger @ 2s..20s */
+    CHECK(o1w_coex_should_refresh_bss(O1W_TRUE, O1W_FALSE, 2000U, 6U, 4U, 0x000BU),
+          "Refresh triggers at 2s when coex degraded + TX>=6 + RX<=8 + rxv=6Mbps");
+    CHECK(!o1w_coex_should_refresh_bss(O1W_FALSE, O1W_FALSE, 3000U, 20U, 2U, 0x000BU),
+          "No refresh when BT OFF / coex not degraded");
+    CHECK(!o1w_coex_should_refresh_bss(O1W_TRUE, O1W_TRUE, 3000U, 20U, 2U, 0x000BU),
+          "No duplicate refresh once refresh_done=1");
+    CHECK(!o1w_coex_should_refresh_bss(O1W_TRUE, O1W_FALSE, 1500U, 20U, 2U, 0x000BU),
+          "No refresh before 2000ms settle window");
+    CHECK(!o1w_coex_should_refresh_bss(O1W_TRUE, O1W_FALSE, 25000U, 20U, 2U, 0x000BU),
+          "No refresh after 20000ms window");
+    CHECK(!o1w_coex_should_refresh_bss(O1W_TRUE, O1W_FALSE, 3000U, 20U, 2U, 0x1085U),
+          "No refresh when VHT 80MHz MCS5 RXV is already healthy");
+    CHECK(!o1w_coex_should_refresh_bss(O1W_TRUE, O1W_FALSE, 3000U, 4U, 0U, 0x000BU),
+          "No refresh on idle link with TX<6");
+
+    /* C. Bounded unsolicited disassoc recovery @ 6s..30s */
+    CHECK(o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_FALSE, 6000U, 12U, 5U, 0x000BU, 0U),
+          "Stall recovery triggers at 6s after refresh failed to clear coex stall");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_FALSE, O1W_FALSE, 6000U, 20U, 5U, 0x000BU, 0U),
+          "Stall recovery waits until in-place BSS refresh has been attempted");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_TRUE, 6000U, 20U, 5U, 0x000BU, 0U),
+          "Stall recovery triggers at most once (prevents reconnect loops)");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_FALSE, 5999U, 20U, 5U, 0x000BU, 0U),
+          "No stall recovery before 6000ms");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_FALSE, 30001U, 20U, 5U, 0x000BU, 0U),
+          "No stall recovery after 30000ms window");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_FALSE, 8000U, 20U, 5U, 0x1085U, 0U),
+          "No stall recovery when VHT RXV is healthy");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_FALSE, 8000U, 20U, 5U, 0x000BU, 1U),
+          "No stall recovery when RX BA BAR activity is present");
+    CHECK(!o1w_coex_should_recover_stall(O1W_TRUE, O1W_TRUE, O1W_FALSE, 8000U, 20U, 9U, 0x000BU, 0U),
+          "No stall recovery when RX count > 8");
+    CHECK(!o1w_coex_should_recover_stall(O1W_FALSE, O1W_TRUE, O1W_FALSE, 8000U, 20U, 2U, 0x000BU, 0U),
+          "No stall recovery when coex is not degraded");
+}
+
 void mainCRTStartup(void)
 {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1447,9 +1501,10 @@ void mainCRTStartup(void)
     suite_10_negative_and_bounds_fuzzing();
     suite_11_enterprise_8021x_transition_tkip_gtk();
     suite_12_v1028_5ghz_coldboot_dhcp_fixes();
+    suite_13_v10210_coex_coldboot_stall_recovery();
 
     t_puts("=== SUMMARY: checks="); t_putu(g_checks);
     t_puts(" failures="); t_putu(g_fails);
-    t_puts(g_fails == 0 ? " [ALL 12/12 SUITES PASS] ===\r\n" : " [FAILED] ===\r\n");
+    t_puts(g_fails == 0 ? " [ALL 13/13 SUITES PASS] ===\r\n" : " [FAILED] ===\r\n");
     ExitProcess(g_fails == 0 ? 0U : 1U);
 }

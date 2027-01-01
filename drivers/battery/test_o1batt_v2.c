@@ -19,6 +19,7 @@
 
 #include "o1batt_ioctl.h"
 #include "o1batt_core.h"
+#include "o1batt_mipps.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -441,54 +442,315 @@ static void test_prj060_and_abi(void) {
 }
 
 /* =========================================================================
- * Test 7: OTG 5V Boost / Unpowered C-to-DP Cable MUST NOT Report Charging
+ * Test 7: MIPPS HMAC-SHA256, Wire VDO Packing & PD 3.0 APDO Decoder
  * ========================================================================= */
-static void test_otg_sourcing_masks_online(void) {
+static void test_mipps_crypto_and_apdo(void) {
+    static const uint8_t ref32[32] = {
+        0xeb,0xc5,0x9e,0xa8, 0x75,0xed,0x2c,0xef, 0xeb,0xc0,0x76,0x50, 0xaa,0xf5,0xaa,0x62,
+        0xa2,0xaa,0x76,0x34, 0x5e,0x43,0xe3,0xc3, 0x0f,0x05,0x81,0x68, 0xe3,0xed,0xe8,0x0e
+    };
+    const uint32_t rand_vdos[4] = { 0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U };
+    const uint32_t rx_ok[4]     = { 0xEBC59EA8U, 0x75ED2CEFU, 0xEBC07650U, 0xAAF5AA62U };
+    const uint32_t rx_bad[4]    = { 0xEBC59EA8U, 0x75ED2CEFU, 0xEBC07650U, 0xAAF5AA63U };
+    uint8_t out32[32];
+    uint32_t seed_vdos[4];
+    uint32_t min_mv = 0U, max_mv = 0U, max_ma = 0U, is_pps = 0U;
+
+    o1batt_mipps_compute_digest(0U, rand_vdos, 0x00001234U, out32);
+    CHECK(memcmp(out32, ref32, 32U) == 0, "MIPPS HMAC-SHA256 matches Python hashlib reference");
+    CHECK(o1batt_mipps_verify_adapter_digest(rx_ok, out32) == 1, "MIPPS adapter digest verify PASS");
+    CHECK(o1batt_mipps_verify_adapter_digest(rx_bad, out32) == 0, "MIPPS adapter digest verify rejects 1-bit flip");
+
+    o1batt_mipps_bytes_to_vdos(g_mipps_session_seeds[0], seed_vdos);
+    CHECK(seed_vdos[0] == 0xD6E97705U && seed_vdos[3] == 0x8C7467B8U, "MIPPS session_seed[0] BE VDO packing");
+
+    {
+        uint32_t apdo_120w = (3U << 30) | (200U << 17) | (50U << 8) | 120U;
+        uint32_t st = o1batt_pd_decode_pdo(apdo_120w, &min_mv, &max_mv, &max_ma, &is_pps);
+        CHECK(st == 3U && is_pps == 1U && min_mv == 5000U && max_mv == 20000U && max_ma == 6000U,
+              "PD 3.0 5-20V/6A 120W PPS APDO decoded accurately");
+    }
+}
+
+/* =========================================================================
+ * Test 8: Dual SC8585 Charge Pump + PPS/MIPPS Engine & Safety Interlocks
+ * ========================================================================= */
+static void test_cp_pps_engine(void) {
+    /* 1. PPS RDO encoding (20mV / 50mA quantization) */
+    {
+        uint32_t rdo = o1batt_pd_encode_pps_rdo(7U, 16800U, 5000U);
+        CHECK(((rdo >> 28) & 0x7U) == 7U, "PPS RDO obj_pos=7");
+        CHECK(((rdo >> 9) & 0x7FFU) == 840U, "PPS RDO 16800mV -> 840 * 20mV");
+        CHECK((rdo & 0x7FU) == 100U, "PPS RDO 5000mA -> 100 * 50mA");
+    }
+
+    /* 2. APDO selector for 2:1 (11V/6A) vs 4:1 (20V/6A MIPPS 120W & 20V/5A PD 100W) */
+    {
+        uint32_t pdos[7] = {
+            0x0A01912CU, /* Fixed 5V/3A */
+            0x0002D12CU, /* Fixed 9V/3A */
+            0x0003C12CU, /* Fixed 12V/3A */
+            0x0004B12CU, /* Fixed 15V/3A */
+            0x00064145U, /* Fixed 20V/3.25A */
+            (3U << 30) | (110U << 17) | (50U << 8) | 120U, /* PDO[6] PPS 5-11V/6A */
+            (3U << 30) | (200U << 17) | (50U << 8) | 120U  /* PDO[7] PPS 5-20V/6A */
+        };
+        O1BATT_PPS_APDO apdo;
+        CHECK(o1batt_pd_select_pps_apdo(pdos, 7U, 2U, &apdo) == 0 &&
+              apdo.obj_pos == 6U && apdo.max_mv == 11000U && apdo.max_ma == 6000U,
+              "2:1 mode selects PDO[6] 5-11V/6A APDO");
+        CHECK(o1batt_pd_select_pps_apdo(pdos, 7U, 4U, &apdo) == 0 &&
+              apdo.obj_pos == 7U && apdo.max_mv == 20000U && apdo.max_ma == 6000U,
+              "4:1 mode selects PDO[7] 5-20V/6A 120W APDO");
+
+        pdos[5] = (3U << 30) | (200U << 17) | (50U << 8) | 100U;
+        CHECK(o1batt_pd_select_pps_apdo(pdos, 6U, 4U, &apdo) == 0 &&
+              apdo.obj_pos == 6U && apdo.max_mv == 20000U && apdo.max_ma == 5000U,
+              "4:1 mode selects PD 100W 5-20V/5A APDO");
+    }
+
+    /* 3. SC8585 allowlist + gated CHG_EN interlock */
+    {
+        MOCK_I2C m;
+        O1BATT_I2C_BUS bus;
+        uint32_t blocked = 0U;
+        mock_i2c_init(&m);
+        bind_bus(&bus, &m);
+        m.slave_present[SC8585_MASTER_ADDR] = 1U;
+        m.regs[SC8585_MASTER_ADDR][SC8585_REG_CTRL1] = SC8585_CTRL1_OVPGATE_ONLY;
+
+        CHECK(o1batt_sc8585_reg_write_allowed(SC8585_REG_CTRL1, SC8585_CTRL1_CP_ACTIVE) == 0,
+              "Ungated SC8585 CTRL1 CHG_EN=1 still blocked");
+        CHECK(o1batt_sc8585_reg_write_allowed(SC8585_REG_USB_OVP, SC8585_OVP_22V_VAL) == 1 &&
+              o1batt_sc8585_reg_write_allowed(SC8585_REG_BUS_OUT_OVP, SC8585_BUS_OUT_OVP_4_1_VAL) == 1 &&
+              o1batt_sc8585_reg_write_allowed(SC8585_REG_MODE, SC8585_MODE_4TO1_VAL) == 1,
+              "SC8585 4:1 OVP/MODE registers allowed");
+
+        CHECK(o1batt_sc8585_set_chg_en_gated(&bus, SC8585_MASTER_ADDR, 1U, 0U, &blocked) == O1BATT_I2C_ERR_GUARD &&
+              blocked == 1U && m.regs[SC8585_MASTER_ADDR][SC8585_REG_CTRL1] == SC8585_CTRL1_OVPGATE_ONLY,
+              "Gated SC8585 CHG_EN=1 blocked when interlock_ok=0");
+
+        CHECK(o1batt_sc8585_set_chg_en_gated(&bus, SC8585_MASTER_ADDR, 1U, 1U, &blocked) == O1BATT_I2C_OK &&
+              m.regs[SC8585_MASTER_ADDR][SC8585_REG_CTRL1] == SC8585_CTRL1_CP_ACTIVE,
+              "Gated SC8585 CHG_EN=1 writes 0xA8 when interlock_ok=1");
+
+        CHECK(o1batt_sc8585_set_chg_en_gated(&bus, SC8585_MASTER_ADDR, 0U, 0U, &blocked) == O1BATT_I2C_OK &&
+              m.regs[SC8585_MASTER_ADDR][SC8585_REG_CTRL1] == SC8585_CTRL1_OVPGATE_ONLY,
+              "Gated SC8585 CHG_EN=0 always restores 0x28");
+    }
+
+    /* 4. SC6601A 22V OVP verified write */
+    {
+        MOCK_I2C m;
+        O1BATT_I2C_BUS bus;
+        uint32_t blocked = 0U;
+        uint8_t rb = 0U;
+        mock_i2c_init(&m);
+        bind_bus(&bus, &m);
+        m.slave_present[SC6601A_ADDR] = 1U;
+        m.regs[SC6601A_ADDR][SC6601A_REG_VAC_VBUS_OVP] = SC6601A_OVP_14V_VAL;
+        CHECK(o1batt_sc6601_set_ovp22_verified(&bus, &rb, &blocked) == O1BATT_I2C_OK &&
+              rb == SC6601A_OVP_22V_VAL &&
+              m.regs[SC6601A_ADDR][SC6601A_REG_VAC_VBUS_OVP] == SC6601A_OVP_22V_VAL,
+              "SC6601A 22V OVP write & readback verified");
+    }
+
+    /* 5. PPS closed-loop regulation (CC ramp, over-current drop, CV taper, VBAT full exit) */
+    {
+        uint32_t next_mv = 0U, next_ma = 0U;
+        CHECK(o1batt_cp_compute_pps_step(4U, 4000U, 8500, 2200U,
+                                         5000U, 20000U, 6000U, 5000U, 18000U, 16400U,
+                                         &next_mv, &next_ma) == 1 &&
+              next_mv > 16400U && (next_mv % 20U) == 0U && next_ma == 5000U,
+              "PPS CC loop ramps voltage up on 20mV grid");
+
+        CHECK(o1batt_cp_compute_pps_step(4U, 4000U, 20500, 5300U,
+                                         5000U, 20000U, 6000U, 5000U, 18000U, 17200U,
+                                         &next_mv, &next_ma) == 1 &&
+              next_mv < 17200U,
+              "PPS loop steps voltage down when IBUS/IBAT exceeds target");
+
+        CHECK(o1batt_cp_compute_pps_step(4U, 4425U, 15000, 4000U,
+                                         5000U, 20000U, 6000U, 5000U, 18000U, 18600U,
+                                         &next_mv, &next_ma) == 1 &&
+              next_mv < 18600U,
+              "PPS CV taper reduces voltage when VBAT >= 4420mV");
+
+        CHECK(o1batt_cp_compute_pps_step(4U, 4455U, 4500, 1200U,
+                                         5000U, 20000U, 6000U, 5000U, 18000U, 18000U,
+                                         &next_mv, &next_ma) == 0,
+              "PPS loop requests exit when VBAT >= 4450mV");
+    }
+
+    /* 6. Auto-CP thermal/JEITA/VBAT safety gate + anti-oscillation hysteresis + soft derating */
+    {
+        uint32_t vbat_latch = 0U, therm_latch = 0U, derate = 0U;
+
+        /* Normal entry allowed (even when SC6601A Buck is warm at 84C, since CP cools SC6601A) */
+        CHECK(o1batt_cp_eval_safety_gate(0, 4000U, 3050U, O1BATT_JEITA_NORMAL, 45U, 84,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_NONE &&
+              derate == 100U && vbat_latch == 0U && therm_latch == 0U,
+              "Auto-CP entry allowed in normal JEITA with warm Buck (84C)");
+
+        /* Soft thermal derating at 72C (65%) and 77C (50%) */
+        CHECK(o1batt_cp_eval_safety_gate(1, 4100U, 3080U, O1BATT_JEITA_NORMAL, 73U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_NONE &&
+              derate == 65U,
+              "SC8585 Tdie >= 72C triggers 65% soft thermal derating");
+
+        CHECK(o1batt_cp_eval_safety_gate(1, 4100U, 3080U, O1BATT_JEITA_NORMAL, 78U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_NONE &&
+              derate == 50U,
+              "SC8585 Tdie >= 77C triggers 50% soft thermal derating");
+
+        /* Hard Tdie cutoff at 82C latches thermal hysteresis; blocked at 70C, resumes at <=65C */
+        CHECK(o1batt_cp_eval_safety_gate(1, 4100U, 3080U, O1BATT_JEITA_NORMAL, 82U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_TDIE_HOT &&
+              therm_latch == 1U,
+              "SC8585 Tdie >= 82C triggers TDIE_HOT exit and sets thermal latch");
+
+        CHECK(o1batt_cp_eval_safety_gate(0, 4100U, 3080U, O1BATT_JEITA_NORMAL, 70U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_TDIE_HOT &&
+              therm_latch == 1U,
+              "Thermal hysteresis blocks CP re-entry while Tdie (70C) > 65C");
+
+        CHECK(o1batt_cp_eval_safety_gate(0, 4100U, 3080U, O1BATT_JEITA_NORMAL, 65U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_NONE &&
+              therm_latch == 0U && derate == 100U,
+              "Thermal hysteresis clears and allows re-entry once Tdie <= 65C");
+
+        /* JEITA warm/hot exit + hysteresis (must cool <= 42C = 3152 dK) */
+        CHECK(o1batt_cp_eval_safety_gate(1, 4100U, 3200U, O1BATT_JEITA_WARM, 45U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_JEITA &&
+              therm_latch == 1U,
+              "JEITA WARM (>45C) triggers immediate CP exit and thermal latch");
+
+        CHECK(o1batt_cp_eval_safety_gate(0, 4100U, 3170U, O1BATT_JEITA_NORMAL, 45U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_JEITA &&
+              therm_latch == 1U,
+              "JEITA hysteresis blocks re-entry at 43.9C (>42.0C resume threshold)");
+
+        CHECK(o1batt_cp_eval_safety_gate(0, 4100U, 3140U, O1BATT_JEITA_NORMAL, 45U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_NONE &&
+              therm_latch == 0U,
+              "JEITA hysteresis clears and allows re-entry once battery <= 42.0C");
+
+        /* VBAT full exit (>=4450mV) + hysteresis (must drop <= 4200mV) */
+        CHECK(o1batt_cp_eval_safety_gate(1, 4450U, 3050U, O1BATT_JEITA_NORMAL, 45U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_VBAT_FULL &&
+              vbat_latch == 1U,
+              "VBAT >= 4450mV triggers VBAT_FULL exit and latches");
+
+        CHECK(o1batt_cp_eval_safety_gate(0, 4320U, 3050U, O1BATT_JEITA_NORMAL, 45U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_VBAT_FULL &&
+              vbat_latch == 1U,
+              "VBAT hysteresis blocks re-entry at 4320mV (>4200mV)");
+
+        CHECK(o1batt_cp_eval_safety_gate(0, 4190U, 3050U, O1BATT_JEITA_NORMAL, 45U, 42,
+                                         &vbat_latch, &therm_latch, &derate) == O1BATT_CP_EXIT_NONE &&
+              vbat_latch == 0U,
+              "VBAT hysteresis clears and allows re-entry once VBAT <= 4200mV");
+    }
+}
+
+static void test_otg_hub_no_false_charging(void) {
     O1BATT_FG_SAMPLE fg_m, fg_s;
     O1BATT_SC6601A_SAMPLE sc;
+    O1BATT_PD_STATE pd;
     O1BATT_STATUS_INFO st;
 
     memset(&fg_m, 0, sizeof(fg_m));
     memset(&fg_s, 0, sizeof(fg_s));
     memset(&sc,   0, sizeof(sc));
+    memset(&pd,   0, sizeof(pd));
 
-    fg_m.valid = 1U; fg_m.voltage_mv = 4048U; fg_m.current_ma = -1238; fg_m.avg_current_ma = -1200;
-    fg_m.soc_pct = 70U; fg_m.soh_pct = 99U; fg_m.rm_mah = 4270U; fg_m.fcc_mah = 6100U; fg_m.dc_mah = 6100U;
-    fg_m.temp_dk = 3012U;
+    fg_m.valid = 1U; fg_m.voltage_mv = 4150U; fg_m.current_ma = -450; fg_m.avg_current_ma = -450;
+    fg_m.soc_pct = 82U; fg_m.soh_pct = 97U; fg_m.rm_mah = 3800U; fg_m.fcc_mah = 4650U; fg_m.dc_mah = 5305U; fg_m.temp_dk = 3010U;
+    fg_s = fg_m;
 
-    /* Case 1: Unpowered C-to-DP cable with GPIO6 OTG_BOOST_EN=1, VBUS=4803mV, pd=9 */
-    sc.valid = 1U; sc.online = 1U; sc.chg_phase = O1BATT_CHG_STAT_CC; sc.vbus_mv = 4803U; sc.ibus_ma = 1125U;
-    uint32_t src1 = o1batt_is_otg_vbus_sourcing(&sc, 1U, 1U, O1BATT_PD_FLAG_ATTACHED | O1BATT_PD_FLAG_OTG_BOOST_ON, 0x02U, 1U);
-    CHECK(src1 == 1U, "OTG GPIO+pd_flag detected as sourcing");
-    o1batt_apply_otg_online_mask(&sc, src1);
-    memset(&st, 0, sizeof(st));
-    o1batt_combine_telemetry(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_s, &sc, 0U, &st);
-    CHECK(st.sc_online == 0U, "OTG DP cable masks sc_online to 0");
-    CHECK((st.power_state & O1BATT_PWR_ON_LINE) == 0U, "OTG DP cable clears BATTERY_POWER_ON_LINE");
-    CHECK((st.power_state & O1BATT_PWR_CHARGING) == 0U, "OTG DP cable clears BATTERY_CHARGING");
-    CHECK((st.power_state & O1BATT_PWR_DISCHARGING) != 0U, "OTG DP cable reports BATTERY_DISCHARGING");
+    /* 1. Driver-enabled 5V OTG boost powering an unpowered USB Hub (VBUS=5V, sc.online=1) */
+    sc.valid = 1U; sc.online = 1U; sc.vbus_mv = 5020U; sc.ibus_ma = 0U; sc.chg_phase = O1BATT_CHG_STAT_CC;
+    pd.otg_boost_on = 1U; pd.power_role = O1BATT_PD_PR_SOURCE; pd.last_role_ctrl = 0x15U;
+    pd.last_cc_status = 0x02U; /* Partner Rd on CC1, bit4=0 */
+    pd.last_pwr_status = 0x1CU; /* VBUS_PRESENT + SOURCING_VBUS */
+    uint32_t otg = o1batt_is_otg_sourcing(&pd, 1U);
+    CHECK(otg == 1U, "USB Hub with OTG boost on is detected as otg_sourcing=1");
+    o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, otg, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U &&
+          (st.power_state & O1BATT_PWR_DISCHARGING) != 0U && st.sc_online == 0U,
+          "USB Hub OTG sourcing NEVER reports ON_LINE or CHARGING");
 
-    /* Case 2: o1dp holds Source+Rd (cc=0x08) even if o1batt pd_state.otg_boost_on==0 */
-    sc.valid = 1U; sc.online = 1U; sc.chg_phase = O1BATT_CHG_STAT_CC; sc.vbus_mv = 4803U;
-    uint32_t src2 = o1batt_is_otg_vbus_sourcing(&sc, 1U, 0U, 0U, 0x08U, 0U);
-    CHECK(src2 == 1U, "Source+Rd cc=0x08 detected as OTG sourcing");
-    o1batt_apply_otg_online_mask(&sc, src2);
-    memset(&st, 0, sizeof(st));
-    o1batt_combine_telemetry(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_s, &sc, 0U, &st);
-    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U, "Source+Rd cc=0x08 clears charging");
+    /* 2. UEFI-left OTG GPIO high (otg_boost_on==0) + Rd Hub + 5V VBUS */
+    memset(&pd, 0, sizeof(pd));
+    pd.last_role_ctrl = 0x15U; pd.last_cc_status = 0x02U; pd.last_pwr_status = 0x0CU;
+    otg = o1batt_is_otg_sourcing(&pd, 1U);
+    CHECK(otg == 1U, "UEFI-left OTG GPIO high with Rd Hub is detected as otg_sourcing=1");
+    o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, otg, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U &&
+          (st.power_state & O1BATT_PWR_DISCHARGING) != 0U,
+          "UEFI-left OTG Hub NEVER reports ON_LINE or CHARGING");
 
-    /* Case 3: Real charger / powered PD dock (cc=0x14 Rp, GPIO=0, i=+850mA) */
-    fg_m.current_ma = 850;
-    sc.valid = 1U; sc.online = 1U; sc.chg_phase = O1BATT_CHG_STAT_CC; sc.vbus_mv = 5000U;
-    uint32_t src3 = o1batt_is_otg_vbus_sourcing(&sc, 1U, 0U, O1BATT_PD_FLAG_ATTACHED, 0x14U, 0U);
-    CHECK(src3 == 0U, "Real charger Rp cc=0x14 is NOT OTG sourcing");
-    o1batt_apply_otg_online_mask(&sc, src3);
-    memset(&st, 0, sizeof(st));
-    o1batt_combine_telemetry(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_s, &sc, 0U, &st);
-    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) ==
-          (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING), "Real charger keeps ON_LINE | CHARGING");
+    /* 3. Real USB-C charger with Partner Rp (CC bit4==1) overrides stale UEFI OTG GPIO */
+    pd.last_cc_status = 0x13U; pd.last_pwr_status = 0x0CU;
+    otg = o1batt_is_otg_sourcing(&pd, 1U);
+    CHECK(otg == 0U, "Real USB-C charger (Partner Rp) is NEVER treated as otg_sourcing");
+    fg_m.current_ma = 1200; fg_m.avg_current_ma = 1200; fg_s = fg_m;
+    sc.ibus_ma = 1800U; sc.chg_phase = O1BATT_CHG_STAT_CC;
+    o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, otg, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING),
+          "Real USB-C charger still reports ON_LINE | CHARGING");
 
-    /* Case 4: SC6601A OTG buck isolate clears CHG_EN(0x3C[0]) + VAC_PD(0x08[5]) safely & restores on detach */
+    /* 4. Ghost 5V VBUS backfeed (unpowered hub, ibus=0, discharging -900mA, no chg phase) */
+    fg_m.current_ma = -450; fg_m.avg_current_ma = -450; fg_s = fg_m;
+    sc.online = 1U; sc.vbus_mv = 4900U; sc.ibus_ma = 0U; sc.chg_phase = O1BATT_CHG_STAT_NONE;
+    o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U &&
+          (st.power_state & O1BATT_PWR_DISCHARGING) != 0U,
+          "Ghost 5V VBUS backfeed with 0mA IBUS and active discharge reports DISCHARGING");
+
+    /* 5. Real 18V SC8585 CP fast charge (buck paused ibus=0, FG +3000mA) still reports ON_LINE | CHARGING */
+    fg_m.current_ma = 1500; fg_m.avg_current_ma = 1500; fg_s = fg_m;
+    sc.online = 1U; sc.vbus_mv = 18000U; sc.ibus_ma = 0U; sc.chg_phase = O1BATT_CHG_STAT_NONE;
+    o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING),
+          "18V CP fast charge with buck paused still reports ON_LINE | CHARGING");
+
+    /* 6. Real slow 5V/500mA charger under heavy load (ibus=450mA, FG -400mA, chg_phase=CC) still reports ON_LINE | CHARGING */
+    fg_m.current_ma = -200; fg_m.avg_current_ma = -200; fg_s = fg_m;
+    sc.online = 1U; sc.vbus_mv = 4950U; sc.ibus_ma = 450U; sc.chg_phase = O1BATT_CHG_STAT_CC;
+    o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING),
+          "Real slow 5V/500mA charger under heavy load still reports ON_LINE | CHARGING");
+
+    /* 7. Hub unplug transient: OTG transitions 1->0 while SC6601A still holds 5040mV/492mA -> ZERO charging flicker! */
+    {
+        uint32_t cd = 0U;
+        uint32_t eff;
+        fg_m.current_ma = -850; fg_m.avg_current_ma = -850; fg_s = fg_m;
+        sc.online = 1U; sc.vbus_mv = 5040U; sc.ibus_ma = 492U; sc.chg_phase = O1BATT_CHG_STAT_CC;
+        /* Poll 0: Hub still plugged in (otg=1) */
+        eff = o1batt_eval_otg_effective(1U, 1U, 0x02U, 5040U, -1700, &cd);
+        CHECK(eff == 1U && cd == 2U, "OTG active arms detach cooldown=2");
+        /* Poll 1: Exact unplug poll (otg_now=0, prev_otg=1, stale sc=5040mV/492mA, no Rp) */
+        eff = o1batt_eval_otg_effective(0U, 1U, 0x20U, 5040U, -1690, &cd);
+        CHECK(eff == 1U && cd == 2U, "Exact Hub unplug poll suppresses stale 5V OTG boost sample");
+        o1batt_combine_telemetry_ex(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, eff, &st);
+        CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U &&
+              (st.power_state & O1BATT_PWR_DISCHARGING) != 0U,
+              "Hub unplug poll NEVER flickers ON_LINE or CHARGING");
+        /* Poll 2: Decaying VBUS capacitor at 4100mV still suppressed */
+        eff = o1batt_eval_otg_effective(0U, 0U, 0x20U, 4100U, -1600, &cd);
+        CHECK(eff == 1U && cd == 1U, "Decaying VBUS (4100mV) suppressed during cooldown");
+        /* Poll 3: VBUS bled to 3mV -> cooldown clears immediately */
+        eff = o1batt_eval_otg_effective(0U, 0U, 0x20U, 3U, -1550, &cd);
+        CHECK(eff == 0U && cd == 0U, "Cooldown clears immediately once VBUS < 2000mV");
+        /* Real charger plugged immediately after Hub unplug (CC Rp bit4=1) cancels cooldown instantly */
+        cd = 2U;
+        eff = o1batt_eval_otg_effective(0U, 1U, 0x13U, 5000U, -200, &cd);
+        CHECK(eff == 0U && cd == 0U, "Real USB-C charger (Partner Rp) cancels Hub unplug cooldown immediately");
+    }
+
+    /* 8. SC6601A OTG buck isolate clears CHG_EN(0x3C[0]) + VAC_PD(0x08[5]) safely & restores on detach (upstream 5315039) */
     {
         MOCK_I2C m;
         O1BATT_I2C_BUS bus;
@@ -510,6 +772,70 @@ static void test_otg_sourcing_masks_online(void) {
     }
 }
 
+/* =========================================================================
+ * Test 10: Dual-Parallel Single-FG Miss Scaling (No 40%->20% Drop) & CP Soft-Start No Flicker
+ * ========================================================================= */
+static void test_dual_fg_no_halving_and_cp_no_flicker(void) {
+    O1BATT_FG_SAMPLE fg_m, fg_s, fg_bad;
+    O1BATT_SC6601A_SAMPLE sc;
+    O1BATT_STATUS_INFO st_both, st_s_only, st_m_only, st_dijun, st_cp, st_fb;
+
+    memset(&fg_m,   0, sizeof(fg_m));
+    memset(&fg_s,   0, sizeof(fg_s));
+    memset(&fg_bad, 0, sizeof(fg_bad));
+    memset(&sc,     0, sizeof(sc));
+
+    fg_m.valid = 1U; fg_m.voltage_mv = 3820U; fg_m.current_ma = -250; fg_m.avg_current_ma = -240;
+    fg_m.soc_pct = 40U; fg_m.soh_pct = 97U; fg_m.rm_mah = 1932U; fg_m.fcc_mah = 4845U; fg_m.dc_mah = 5305U;
+    fg_m.temp_dk = 3052U; fg_m.tte_min = 460U; fg_m.ttf_min = 0xFFFFU;
+
+    fg_s.valid = 1U; fg_s.voltage_mv = 3820U; fg_s.current_ma = -240; fg_s.avg_current_ma = -230;
+    fg_s.soc_pct = 40U; fg_s.soh_pct = 97U; fg_s.rm_mah = 1930U; fg_s.fcc_mah = 4844U; fg_s.dc_mah = 5305U;
+    fg_s.temp_dk = 3052U; fg_s.tte_min = 470U; fg_s.ttf_min = 0xFFFFU;
+
+    /* Baseline: both FGs healthy */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, 0U, &st_both);
+    /* Master transient NACK (I2C20 bus contention with SC8585), Slave healthy */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_bad, &fg_s, &sc, 0U, 0U, 0U, &st_s_only);
+    CHECK(st_s_only.topology == O1BATT_TOPO_DUAL_PARALLEL &&
+          st_s_only.remaining_mah == 3860U && st_s_only.full_charge_mah == 9688U && st_s_only.design_mah == 10610U &&
+          st_s_only.current_ma == -480 && st_s_only.remaining_mwh >= (st_both.remaining_mwh - 50U),
+          "Violin master FG transient miss scales slave x2 (no 40%->20% Windows capacity halving)");
+
+    /* Slave transient NACK, Master healthy */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_bad, &sc, 0U, 0U, 0U, &st_m_only);
+    CHECK(st_m_only.topology == O1BATT_TOPO_DUAL_PARALLEL &&
+          st_m_only.remaining_mah == 3864U && st_m_only.design_mah == 10610U && st_m_only.current_ma == -500,
+          "Violin slave FG transient miss scales master x2");
+
+    /* Single-cell dijun must NOT scale x2 */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_bad, &sc, 0U, 0U, 0U, &st_dijun);
+    CHECK(st_dijun.topology == O1BATT_TOPO_DIJUN_1S &&
+          st_dijun.remaining_mah == 1932U && st_dijun.design_mah == 5305U && st_dijun.current_ma == -250,
+          "Single-cell dijun does NOT double capacity or current");
+
+    /* Emergency SC6601A VBAT fallback on violin uses 10610mAh 1S2P capacity */
+    sc.valid = 1U; sc.online = 0U; sc.vbat_mv = 3820U; sc.die_temp_c = 38;
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_bad, &fg_bad, &sc, 0U, 0U, 0U, &st_fb);
+    CHECK(st_fb.topology == O1BATT_TOPO_DUAL_PARALLEL && st_fb.design_mah == 10610U && st_fb.full_charge_mah == 10610U,
+          "Violin VBAT emergency fallback preserves 10610mAh dual-pack denominator");
+
+    /* CP soft-start first second: SC6601A Buck paused (online=0, vbus=3mV), FG momentarily -2300mA -> steady ON_LINE|CHARGING */
+    fg_m.current_ma = -1150; fg_m.avg_current_ma = -1150;
+    fg_s.current_ma = -1150; fg_s.avg_current_ma = -1150;
+    sc.valid = 1U; sc.online = 0U; sc.vbus_mv = 3U; sc.ibus_ma = 5U; sc.chg_phase = O1BATT_CHG_STAT_NONE;
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, 1U, &st_cp);
+    CHECK((st_cp.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING) &&
+          (st_cp.power_state & O1BATT_PWR_DISCHARGING) == 0U,
+          "Active CP soft-start with paused Buck & negative pack current keeps ON_LINE|CHARGING (zero icon flicker)");
+
+    /* OTG sourcing still takes strict precedence over cp_active */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 1U, 1U, &st_cp);
+    CHECK((st_cp.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U &&
+          (st_cp.power_state & O1BATT_PWR_DISCHARGING) != 0U,
+          "OTG sourcing overrides cp_active and reports DISCHARGING");
+}
+
 int main(void) {
     test_sc6601_adc_live_and_freeze();
     test_sc6601_allowlist_and_ovp14();
@@ -517,7 +843,10 @@ int main(void) {
     test_pd_9v_interlock_rx_and_uefi_exit();
     test_violin_1s2p_combiner();
     test_prj060_and_abi();
-    test_otg_sourcing_masks_online();
+    test_mipps_crypto_and_apdo();
+    test_cp_pps_engine();
+    test_otg_hub_no_false_charging();
+    test_dual_fg_no_halving_and_cp_no_flicker();
 
     printf("[HOST TESTS] passed=%d failed=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -2149,9 +2149,19 @@ static int o1bt_hw_spmi_xfer(void *ctx, uint16_t reg, uint8_t *val, int write)
     return -3;
 }
 
+static void o1bt_hw_delay_ms(void *ctx, uint32_t ms);
+
 static void o1bt_hw_lock_shared(void *ctx)
 {
     O1BT_DEV_EXT *e = (O1BT_DEV_EXT *)ctx;
+    if (!e->SharedSyncEvent) {
+        UNICODE_STRING ev_name;
+        RtlInitUnicodeString(&ev_name, L"\\BaseNamedObjects\\O1SpmiFfaSync");
+        for (unsigned att = 0u; att < 100u && !e->SharedSyncEvent; ++att) {
+            e->SharedSyncEvent = IoCreateSynchronizationEvent(&ev_name, &e->SharedSyncHandle);
+            if (!e->SharedSyncEvent) o1bt_hw_delay_ms(e, 100u);
+        }
+    }
     if (e->SharedSyncEvent) {
         LONGLONG to = -50000000LL; /* 5 s */
         (void)KeWaitForSingleObject(e->SharedSyncEvent, 0, 0, 0, &to);

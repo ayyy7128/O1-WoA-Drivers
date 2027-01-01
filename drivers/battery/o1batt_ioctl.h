@@ -33,6 +33,10 @@ extern "C" {
 #define IOCTL_O1BATT_SET_DRP_MODE       O1BATT_CTL_CODE(0x802U)
 #define IOCTL_O1BATT_FORCE_POLL         O1BATT_CTL_CODE(0x803U)
 #define IOCTL_O1BATT_GET_DIAG           O1BATT_CTL_CODE(0x804U)
+#define IOCTL_O1BATT_GET_MIPPS          O1BATT_CTL_CODE(0x805U)
+#define IOCTL_O1BATT_RUN_MIPPS_AUTH     O1BATT_CTL_CODE(0x806U)
+#define IOCTL_O1BATT_GET_CP             O1BATT_CTL_CODE(0x807U)
+#define IOCTL_O1BATT_SET_CP_MODE        O1BATT_CTL_CODE(0x808U)
 
 /* Board target identifiers */
 #define O1BATT_BOARD_UNKNOWN        0U
@@ -113,6 +117,38 @@ extern "C" {
 #define O1BATT_PD_FLAG_DR_SWAP_DONE     0x00000020U
 #define O1BATT_PD_FLAG_VBUS_GUARD_TRIP  0x00000040U  /* OTG blocked due to live VBUS or low SoC */
 #define O1BATT_PD_FLAG_OVP14_VERIFIED   0x00000080U  /* Both SC6601A & SC8585 14V OVP readback OK */
+#define O1BATT_PD_FLAG_PD3_REV          0x00000100U  /* Negotiated PD 3.0 Spec Revision */
+#define O1BATT_PD_FLAG_MIPPS_VERIFIED   0x00000200U  /* Xiaomi MIPPS UVDM bidirectional auth passed */
+#define O1BATT_PD_FLAG_PPS_ACTIVE       0x00000400U  /* PD 3.0 PPS APDO contract active */
+#define O1BATT_PD_FLAG_CP_ACTIVE        0x00000800U  /* Dual SC8585 charge pump(s) active */
+
+/* Charge Pump requested operating policy (IOCTL_O1BATT_SET_CP_MODE) */
+#define O1BATT_CP_REQ_OFF               0U  /* Charge pump disabled (safe 9V/3A Buck only) */
+#define O1BATT_CP_REQ_2TO1              1U  /* 2:1 CP PPS (5..11V -> 1S2P, up to 66W) */
+#define O1BATT_CP_REQ_4TO1              2U  /* 4:1 CP PPS/MIPPS (15..20V -> 1S2P, up to 100W PD / 120W MIPPS) */
+#define O1BATT_CP_REQ_AUTO              3U  /* Automatic: prefer 4:1 (>15V APDO) else 2:1 (11V APDO) */
+
+/* Charge Pump runtime state machine states */
+#define O1BATT_CP_STATE_OFF             0U
+#define O1BATT_CP_STATE_PREP            1U
+#define O1BATT_CP_STATE_RAMP            2U
+#define O1BATT_CP_STATE_CC              3U
+#define O1BATT_CP_STATE_CV              4U
+#define O1BATT_CP_STATE_TEARDOWN        5U
+
+/* Charge Pump exit / stop reason codes */
+#define O1BATT_CP_EXIT_NONE             0U
+#define O1BATT_CP_EXIT_USER_OFF         1U
+#define O1BATT_CP_EXIT_DETACHED         2U
+#define O1BATT_CP_EXIT_NO_APDO          3U
+#define O1BATT_CP_EXIT_VBAT_FULL        4U
+#define O1BATT_CP_EXIT_JEITA            5U
+#define O1BATT_CP_EXIT_TDIE_HOT         6U
+#define O1BATT_CP_EXIT_CP_FAULT         7U
+#define O1BATT_CP_EXIT_PPS_REJECT       8U
+#define O1BATT_CP_EXIT_I2C_ERR          9U
+#define O1BATT_CP_EXIT_OVP_FAIL         10U
+#define O1BATT_CP_EXIT_IBUS_LOW         11U
 
 /* Main status structure returned by IOCTL_O1BATT_GET_STATUS / IOCTL_O1BATT_FORCE_POLL */
 typedef struct _O1BATT_STATUS_INFO {
@@ -269,6 +305,81 @@ typedef struct _O1BATT_DIAG_INFO {
     uint8_t  sc8585_bus_out_ovp;    /* SC8585 Master reg 0x05 (0x2D = 12V/5V 2:1) */
     uint32_t ovp14_verified;        /* 1 = both SC6601A 0x04==0x43 & SC8585 14V OVP verified */
 } O1BATT_DIAG_INFO;
+
+/* PD 3.0 Source Capabilities & Xiaomi MIPPS Authentication snapshot (IOCTL_O1BATT_GET_MIPPS / RUN_MIPPS_AUTH) */
+typedef struct _O1BATT_MIPPS_INFO {
+    uint32_t abi_version;
+    uint32_t auth_state;            /* MIPPS_AUTH_* (0=IDLE, 1=OK, ...) */
+    uint32_t pd_rev;                /* 2=PD2.0, 3=PD3.0 (from Source_Cap SpecRev + 1) */
+    uint32_t verified;              /* 1 = Xiaomi MIPPS bidirectional auth passed */
+    uint32_t reverse_auth_ok;       /* 1 = Cmd 8 reverse auth ACKed */
+    uint32_t svid;                  /* Partner SVID (expect 0x2717 for Xiaomi) */
+    uint32_t adapter_id;            /* Lower 16-bit Product VDO (Discover Identity VDO3 & 0xFFFF) */
+    uint32_t ta_version;            /* Cmd 1 response */
+    uint32_t ta_voltage_uv;         /* Cmd 2 response (u16 * 10000 uV) */
+    uint32_t ta_temp_d10;           /* Cmd 3 response (u16 * 10) */
+    uint32_t key_idx;               /* Selected session_seed / key index (0..9) */
+    uint32_t pre_pdo_count;         /* Source_Cap PDO count BEFORE MIPPS auth */
+    uint32_t pre_pdos[7];           /* Raw Source_Cap PDOs BEFORE auth */
+    uint32_t post_pdo_count;        /* Source_Cap PDO count AFTER MIPPS auth */
+    uint32_t post_pdos[7];          /* Raw Source_Cap PDOs AFTER auth (includes unlocked 120W APDO) */
+    uint32_t max_pps_mv;            /* Highest PPS APDO max voltage (mV) */
+    uint32_t max_pps_ma;            /* Highest PPS APDO max current (mA) */
+    uint32_t max_pps_mw;            /* Highest PPS APDO power (mW) */
+    uint32_t fail_step;             /* Last step reached (1..10) for diagnostics */
+    uint32_t last_rx_hdr;           /* Last received PD header / VDM header for diagnostics */
+    uint32_t discover_id_vdos[4];   /* Discover Identity ACK VDO0..3 */
+} O1BATT_MIPPS_INFO;
+
+/* Charge Pump (Dual SC8585) + PPS Closed-Loop Telemetry (IOCTL_O1BATT_GET_CP) */
+typedef struct _O1BATT_CP_INFO {
+    uint32_t abi_version;
+    uint32_t req_mode;              /* O1BATT_CP_REQ_* (user requested ceiling) */
+    uint32_t state;                 /* O1BATT_CP_STATE_* */
+    uint32_t active_ratio;          /* 0=OFF, 2=2:1, 4=4:1 */
+    uint32_t max_ibus_cap_ma;       /* Software IBUS cap (e.g. 3000..6000 mA) */
+    uint32_t max_ibat_cap_ma;       /* Software IBAT cap (e.g. 6000..22000 mA) */
+    uint32_t exit_reason;           /* O1BATT_CP_EXIT_* */
+
+    /* Active PPS APDO contract & requested setpoint */
+    uint32_t apdo_pos;              /* 1-based PDO index (6 or 7) */
+    uint32_t apdo_min_mv;
+    uint32_t apdo_max_mv;
+    uint32_t apdo_max_ma;
+    uint32_t pps_req_mv;            /* Last PPS requested voltage (mV, 20mV step) */
+    uint32_t pps_req_ma;            /* Last PPS requested current (mA, 50mA step) */
+    uint32_t pps_keepalive_cnt;     /* Number of PPS keep-alive/regulation updates sent */
+
+    /* SC8585 Master (@ I2C20:0x6E) live telemetry */
+    uint8_t  master_present;
+    uint8_t  master_chg_en;         /* CTRL1[7] */
+    uint8_t  master_mode_reg;       /* reg 0x0E */
+    uint8_t  master_pad;
+    uint32_t master_fault;          /* [31:24]=flt_m, [23:16]=r10, [15:8]=r0F, [7:0]=r0A */
+    uint32_t master_vbus_mv;
+    uint32_t master_ibus_ma;
+    uint32_t master_vbat_mv;
+    uint32_t master_tdie_c;
+
+    /* SC8585 Slave (@ I2C9:0x6F) live telemetry */
+    uint8_t  slave_present;
+    uint8_t  slave_chg_en;          /* CTRL1[7] */
+    uint8_t  slave_mode_reg;        /* reg 0x0E */
+    uint8_t  slave_pad;
+    uint32_t slave_fault;           /* [31:24]=flt_m, [23:16]=r10, [15:8]=r0F, [7:0]=r0A */
+    uint32_t slave_vbus_mv;
+    uint32_t slave_ibus_ma;
+    uint32_t slave_vbat_mv;
+    uint32_t slave_tdie_c;
+} O1BATT_CP_INFO;
+
+/* Request for IOCTL_O1BATT_SET_CP_MODE */
+typedef struct _O1BATT_CP_MODE_REQ {
+    uint32_t abi_version;
+    uint32_t req_mode;              /* O1BATT_CP_REQ_* (0=OFF, 1=2:1, 2=4:1, 3=AUTO) */
+    uint32_t max_ibus_ma;           /* 0 = mode default (2:1->6000, 4:1->6000), clamped <= 6000 */
+    uint32_t max_ibat_ma;           /* 0 = mode default (2:1->12000, 4:1->22000), clamped <= 22000 */
+} O1BATT_CP_MODE_REQ;
 
 #ifdef __cplusplus
 }

@@ -249,6 +249,40 @@ O1W_NDIS_STATUS o1w_shim_rx_deliver_nbl(
 O1W_BOOL o1w_shim_is_frame_exempt(const O1W_PORT_STATE *port,
                                   const O1W_WDI_TX_METADATA *txm);
 
+/*
+ * MT6639 BT-WiFi Coex event (eid=0x91, payload b30) & cold-boot stall recovery helpers:
+ *   - 0x00010100: byte[0]=0x00 (WF 5G full antenna/FDD not granted), byte[1]=0x01 (coex degraded)
+ *   - 0x00010108: transitional (byte[0]=0x08 granted, byte[1]=0x01 clearing)
+ *   - 0x00010008: normal FDD/2x2 (byte[0]=0x08, byte[1]=0x00)
+ */
+static inline O1W_BOOL o1w_coex_b30_is_degraded(O1W_U32 b30)
+{
+    return (((b30 & 0x0000FF00U) != 0U) && ((b30 & 0x000000FFU) == 0U)) ? O1W_TRUE : O1W_FALSE;
+}
+
+static inline O1W_BOOL o1w_coex_b30_is_normal(O1W_U32 b30)
+{
+    return (((b30 & 0x0000FF00U) == 0U) && ((b30 & 0x000000FFU) != 0U)) ? O1W_TRUE : O1W_FALSE;
+}
+
+static inline O1W_BOOL o1w_coex_should_refresh_bss(
+    O1W_BOOL coex_degraded, O1W_BOOL refresh_done, O1W_U32 elapsed_ms,
+    O1W_U32 dtx, O1W_U32 drx, O1W_U32 last_rxv0)
+{
+    return (coex_degraded && !refresh_done &&
+            elapsed_ms >= 2000U && elapsed_ms <= 20000U &&
+            dtx >= 6U && drx <= 8U && last_rxv0 <= 0x0FU) ? O1W_TRUE : O1W_FALSE;
+}
+
+static inline O1W_BOOL o1w_coex_should_recover_stall(
+    O1W_BOOL coex_degraded, O1W_BOOL refresh_done, O1W_BOOL already_recovered,
+    O1W_U32 elapsed_ms, O1W_U32 dtx, O1W_U32 drx, O1W_U32 last_rxv0, O1W_U32 ba_bar_cnt)
+{
+    return (coex_degraded && refresh_done && !already_recovered &&
+            elapsed_ms >= 6000U && elapsed_ms <= 30000U &&
+            dtx >= 12U && drx <= 8U && last_rxv0 <= 0x0FU && ba_bar_cnt == 0U) ? O1W_TRUE : O1W_FALSE;
+}
+
 #ifdef __cplusplus
 }
 #endif

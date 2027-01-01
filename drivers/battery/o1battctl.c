@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "o1batt_ioctl.h"
+#include "o1batt_mipps.h"
 
 /* Minimal Win32 kernel32.dll ABI */
 typedef void    *HANDLE;
@@ -282,6 +283,146 @@ static void print_diag(const O1BATT_DIAG_INFO *d) {
     out_str(") battc_notifies="); out_u32(d->battc_status_notifies); out_str("\r\n");
 }
 
+static void out_nl(void) {
+    static const char crlf[2] = { 0x0D, 0x0A };
+    out_raw(crlf, 2U);
+}
+
+static const char *mipps_state_name(uint32_t s) {
+    switch (s) {
+    case MIPPS_AUTH_IDLE:             return "IDLE";
+    case MIPPS_AUTH_OK:               return "OK (VERIFIED)";
+    case MIPPS_AUTH_NO_PD:            return "NO_PD";
+    case MIPPS_AUTH_DR_SWAP_FAIL:     return "DR_SWAP_FAIL";
+    case MIPPS_AUTH_DISCOVER_ID_FAIL: return "DISCOVER_ID_FAIL";
+    case MIPPS_AUTH_NOT_XIAOMI:       return "NOT_XIAOMI";
+    case MIPPS_AUTH_UVDM_TIMEOUT:     return "UVDM_TIMEOUT";
+    case MIPPS_AUTH_DIGEST_MISMATCH:  return "DIGEST_MISMATCH";
+    case MIPPS_AUTH_REVERSE_FAIL:     return "REVERSE_FAIL";
+    default:                          return "UNKNOWN";
+    }
+}
+
+static void print_pdo_list(const char *label, const uint32_t *pdos, uint32_t count) {
+    uint32_t i;
+    out_str("  "); out_str(label); out_str(" ("); out_u32(count); out_str("):"); out_nl();
+    for (i = 0U; i < count && i < 7U; i++) {
+        uint32_t min_mv = 0U, max_mv = 0U, max_ma = 0U, is_pps = 0U;
+        uint32_t stype = o1batt_pd_decode_pdo(pdos[i], &min_mv, &max_mv, &max_ma, &is_pps);
+        out_str("    PDO["); out_u32(i + 1U); out_str("] "); out_hex(pdos[i], 8U); out_str("  ");
+        if (stype == 0U) {
+            out_str("FIXED "); out_u32(max_mv); out_str("mV / "); out_u32(max_ma); out_str("mA (");
+            out_u32((max_mv / 100U) * (max_ma / 10U) / 1000U); out_str("W)"); out_nl();
+        } else if (is_pps) {
+            out_str("PPS   "); out_u32(min_mv); out_str("-"); out_u32(max_mv);
+            out_str("mV / "); out_u32(max_ma); out_str("mA (");
+            out_u32((max_mv / 100U) * (max_ma / 10U) / 1000U); out_str("W)"); out_nl();
+        } else {
+            out_str("TYPE="); out_u32(stype); out_nl();
+        }
+    }
+}
+
+static void print_mipps(const O1BATT_MIPPS_INFO *m) {
+    out_str("=== PD 3.0 & Xiaomi MIPPS Auth Status ==="); out_nl();
+    out_str("  Auth State    : "); out_str(mipps_state_name(m->auth_state));
+    out_str(" (step="); out_u32(m->fail_step);
+    out_str(", PD_Rev="); out_u32(m->pd_rev);
+    out_str(".0, ver="); out_u32(m->verified);
+    out_str(", rev_auth="); out_u32(m->reverse_auth_ok); out_str(")"); out_nl();
+    out_str("  Adapter ID    : SVID="); out_hex(m->svid, 4U);
+    out_str(" adapter_id="); out_hex(m->adapter_id, 4U);
+    out_str(" key_idx="); out_u32(m->key_idx);
+    out_str(" last_rx="); out_hex(m->last_rx_hdr, 8U); out_nl();
+    out_str("  Discover ID   : ");
+    out_hex(m->discover_id_vdos[0], 8U); out_str(" ");
+    out_hex(m->discover_id_vdos[1], 8U); out_str(" ");
+    out_hex(m->discover_id_vdos[2], 8U); out_str(" ");
+    out_hex(m->discover_id_vdos[3], 8U); out_nl();
+    out_str("  TA Telemetry  : ver="); out_hex(m->ta_version, 8U);
+    out_str(" V="); out_u32(m->ta_voltage_uv / 1000U); out_str("mV T=");
+    out_u32(m->ta_temp_d10 / 10U); out_str("C"); out_nl();
+    out_str("  Max PPS APDO  : "); out_u32(m->max_pps_mv); out_str("mV / ");
+    out_u32(m->max_pps_ma); out_str("mA ("); out_u32(m->max_pps_mw / 1000U); out_str("W)"); out_nl();
+    print_pdo_list("Pre-Auth PDOs ", m->pre_pdos, m->pre_pdo_count);
+    print_pdo_list("Post-Auth PDOs", m->post_pdos, m->post_pdo_count);
+}
+
+static const char *cp_state_name(uint32_t s) {
+    switch (s) {
+        case O1BATT_CP_STATE_OFF:      return "OFF";
+        case O1BATT_CP_STATE_PREP:     return "PREP";
+        case O1BATT_CP_STATE_RAMP:     return "RAMP";
+        case O1BATT_CP_STATE_CC:       return "CC";
+        case O1BATT_CP_STATE_CV:       return "CV";
+        case O1BATT_CP_STATE_TEARDOWN: return "TEARDOWN";
+        default:                       return "UNKNOWN";
+    }
+}
+
+static const char *cp_exit_name(uint32_t e) {
+    switch (e) {
+        case O1BATT_CP_EXIT_NONE:       return "NONE";
+        case O1BATT_CP_EXIT_USER_OFF:   return "USER_OFF";
+        case O1BATT_CP_EXIT_DETACHED:   return "DETACHED";
+        case O1BATT_CP_EXIT_NO_APDO:    return "NO_APDO";
+        case O1BATT_CP_EXIT_VBAT_FULL:  return "VBAT_FULL";
+        case O1BATT_CP_EXIT_JEITA:      return "JEITA";
+        case O1BATT_CP_EXIT_TDIE_HOT:   return "TDIE_HOT";
+        case O1BATT_CP_EXIT_CP_FAULT:   return "CP_FAULT";
+        case O1BATT_CP_EXIT_PPS_REJECT: return "PPS_REJECT";
+        case O1BATT_CP_EXIT_I2C_ERR:    return "I2C_ERR";
+        case O1BATT_CP_EXIT_OVP_FAIL:   return "OVP_FAIL";
+        case O1BATT_CP_EXIT_IBUS_LOW:   return "IBUS_LOW";
+        default:                        return "OTHER";
+    }
+}
+
+static const char *cp_req_name(uint32_t r) {
+    switch (r) {
+        case O1BATT_CP_REQ_OFF:  return "OFF";
+        case O1BATT_CP_REQ_2TO1: return "2:1";
+        case O1BATT_CP_REQ_4TO1: return "4:1";
+        case O1BATT_CP_REQ_AUTO: return "AUTO";
+        default:                 return "?";
+    }
+}
+
+static void print_cp(const O1BATT_CP_INFO *c) {
+    uint32_t total_ibus = c->master_ibus_ma + c->slave_ibus_ma;
+    uint32_t vref = (c->master_vbus_mv > 0U) ? c->master_vbus_mv : c->pps_req_mv;
+    out_str("=== Dual SC8585 Charge Pump & PPS/MIPPS Engine ==="); out_nl();
+    out_str("  State         : "); out_str(cp_state_name(c->state));
+    out_str(" (req="); out_str(cp_req_name(c->req_mode));
+    out_str(", ratio="); out_u32(c->active_ratio); out_str(":1");
+    out_str(", exit="); out_str(cp_exit_name(c->exit_reason)); out_str(")"); out_nl();
+    out_str("  PPS APDO      : PDO["); out_u32(c->apdo_pos);
+    out_str("] "); out_u32(c->apdo_min_mv); out_str("-"); out_u32(c->apdo_max_mv);
+    out_str("mV / "); out_u32(c->apdo_max_ma); out_str("mA"); out_nl();
+    out_str("  PPS Request   : "); out_u32(c->pps_req_mv); out_str("mV / ");
+    out_u32(c->pps_req_ma); out_str("mA (cap ibus="); out_u32(c->max_ibus_cap_ma);
+    out_str("mA, ibat="); out_u32(c->max_ibat_cap_ma); out_str("mA)"); out_nl();
+    out_str("  PPS Stats     : keepalive="); out_u32(c->pps_keepalive_cnt);
+    out_str(" est_Pin="); out_u32((total_ibus * vref) / 1000000U);
+    out_str("W total_IBUS="); out_u32(total_ibus); out_str("mA"); out_nl();
+    out_str("  Master (0x6E) : present="); out_u32(c->master_present);
+    out_str(" CHG_EN="); out_u32(c->master_chg_en);
+    out_str(" MODE="); out_hex(c->master_mode_reg, 2U);
+    out_str(" VBUS="); out_u32(c->master_vbus_mv); out_str("mV");
+    out_str(" IBUS="); out_u32(c->master_ibus_ma); out_str("mA");
+    out_str(" VBAT="); out_u32(c->master_vbat_mv); out_str("mV");
+    out_str(" Tdie="); out_u32(c->master_tdie_c); out_str("C");
+    out_str(" FLT="); out_hex(c->master_fault, 8U); out_nl();
+    out_str("  Slave  (0x6F) : present="); out_u32(c->slave_present);
+    out_str(" CHG_EN="); out_u32(c->slave_chg_en);
+    out_str(" MODE="); out_hex(c->slave_mode_reg, 2U);
+    out_str(" VBUS="); out_u32(c->slave_vbus_mv); out_str("mV");
+    out_str(" IBUS="); out_u32(c->slave_ibus_ma); out_str("mA");
+    out_str(" VBAT="); out_u32(c->slave_vbat_mv); out_str("mV");
+    out_str(" Tdie="); out_u32(c->slave_tdie_c); out_str("C");
+    out_str(" FLT="); out_hex(c->slave_fault, 8U); out_nl();
+}
+
 static void print_usage(void) {
     out_str("Usage: o1battctl [command]\r\n"
             "  --status                               Show battery, charger & PD DRP telemetry\r\n"
@@ -335,6 +476,43 @@ void mainCRTStartup(void) {
             ExitProcess(2U);
         }
         print_diag(&dg);
+    } else if (wstr_eq_ascii(argv[1], "--mipps") || wstr_eq_ascii(argv[1], "--mipps-auth")) {
+        O1BATT_MIPPS_INFO mi;
+        DWORD code = wstr_eq_ascii(argv[1], "--mipps-auth") ? IOCTL_O1BATT_RUN_MIPPS_AUTH : IOCTL_O1BATT_GET_MIPPS;
+        memset(&mi, 0, sizeof(mi));
+        if (!DeviceIoControl(hdev, code, NULL, 0U, &mi, (DWORD)sizeof(mi), &ret, NULL)) {
+            out_str("ERROR: IOCTL MIPPS failed (err="); out_u32(GetLastError()); out_str(")"); out_nl();
+            CloseHandle(hdev);
+            ExitProcess(2U);
+        }
+        print_mipps(&mi);
+    } else if (wstr_eq_ascii(argv[1], "--cp")) {
+        O1BATT_CP_INFO ci;
+        memset(&ci, 0, sizeof(ci));
+        if (argc >= 3) {
+            O1BATT_CP_MODE_REQ req;
+            memset(&req, 0, sizeof(req));
+            req.abi_version = O1BATT_ABI_VERSION;
+            if (wstr_eq_ascii(argv[2], "off"))       req.req_mode = O1BATT_CP_REQ_OFF;
+            else if (wstr_eq_ascii(argv[2], "auto")) req.req_mode = O1BATT_CP_REQ_AUTO;
+            else if (wstr_eq_ascii(argv[2], "2to1")) req.req_mode = O1BATT_CP_REQ_2TO1;
+            else if (wstr_eq_ascii(argv[2], "4to1")) req.req_mode = O1BATT_CP_REQ_4TO1;
+            else { print_usage(); CloseHandle(hdev); ExitProcess(3U); }
+            if (argc >= 4) req.max_ibus_ma = wstr_to_u32(argv[3]);
+            if (argc >= 5) req.max_ibat_ma = wstr_to_u32(argv[4]);
+            if (!DeviceIoControl(hdev, IOCTL_O1BATT_SET_CP_MODE, &req, (DWORD)sizeof(req), &ci, (DWORD)sizeof(ci), &ret, NULL)) {
+                out_str("ERROR: IOCTL_O1BATT_SET_CP_MODE failed (err="); out_u32(GetLastError()); out_str(")"); out_nl();
+                CloseHandle(hdev);
+                ExitProcess(2U);
+            }
+        } else {
+            if (!DeviceIoControl(hdev, IOCTL_O1BATT_GET_CP, NULL, 0U, &ci, (DWORD)sizeof(ci), &ret, NULL)) {
+                out_str("ERROR: IOCTL_O1BATT_GET_CP failed (err="); out_u32(GetLastError()); out_str(")"); out_nl();
+                CloseHandle(hdev);
+                ExitProcess(2U);
+            }
+        }
+        print_cp(&ci);
     } else if (wstr_eq_ascii(argv[1], "--profile") && argc >= 3) {
         O1BATT_CHARGE_POLICY_REQ req;
         O1BATT_CHARGE_POLICY_RESP resp;

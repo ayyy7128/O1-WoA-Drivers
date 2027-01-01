@@ -1,5 +1,5 @@
 /*
- * o1wifi.c — Xiaomi Pad 7 Ultra (jinghu / XRING O1) MediaTek MT6639 Wi-Fi 7 (v1.0.0.24)
+ * o1wifi.c 鈥?Xiaomi Pad 7 Ultra (jinghu / XRING O1) MediaTek MT6639 Wi-Fi 7 (v1.0.0.24)
  * Pure NDIS 6.x Ethernet-emulated Miniport Driver for Windows 11 ARM64 (Build 26100/26200)
  *
  * Architecture:
@@ -679,7 +679,7 @@ static void put_le32(uint8_t *p, uint32_t v)
  * (verified from stock wlan_drv_gen4m_eap_6639.ko cnmStaRecChangeState / nicUniCmdStaRecTagState):
  *   0 = STA_STATE_1 (Unauthenticated / Unassociated)
  *   1 = STA_STATE_2 (Authenticated / Unassociated)
- *   2 = STA_STATE_3 (Authenticated & Associated — full HT/VHT/RA/BA_OFFLOAD active)
+ *   2 = STA_STATE_3 (Authenticated & Associated 鈥?full HT/VHT/RA/BA_OFFLOAD active)
  */
 #define O1_STA_STATE_1          0u
 #define O1_STA_STATE_2          1u
@@ -1475,6 +1475,10 @@ typedef struct _O1_WIFI_ADAPTER {
     uint32_t tx_tok_freed, tx_tok_busy_hits, tx_q_drops, addba_logged;
     uint32_t ba_rx_cnt, ba_tx_cnt, ba_del_cnt, addba_acc_cnt, fw_drop_ssn_cnt;
     uint32_t last_rxv0, last_rxv3;
+    uint32_t last_coex_b30;
+    int coex_degraded, coex_recovered_pending, coex_bss_refresh_done, cold_reassoc_tried;
+    LONGLONG keys_ready_qpc;
+    ULONGLONG keys_ready_tx_pkts, keys_ready_rx_pkts;
     uint32_t stat_next_log, rx_rr_toggle, fw_ev_logged, sleep_ev_logged, ba_ev_logged, eapol_conn_logged, wd_last_tf;
     uint32_t stat_max_rx_burst, stat_slp_cnt;
     LONGLONG last_stat_qpc, wd_stall_qpc, stat_slp_qpc, last_scan_qpc, connect_qpc;
@@ -1502,6 +1506,7 @@ typedef struct _O1_WIFI_ADAPTER {
     KEVENT WdiCmdDoneEvent;
     volatile LONG wdi_cmd_type; /* 1=open, 2=close, 3=scan, 4=connect, 5=disconnect, 6=set_key, 7=del_key */
     volatile LONG wdi_abort_scan;
+    volatile uint32_t wdi_abort_scan_tx; /* 0 = wildcard (radio off/halt), else specific scan tx_id */
     volatile LONG wdi_radio_ind_pending;
     O1W_NDIS_STATUS wdi_cmd_status;
     O1W_WDI_PORT_ID wdi_cmd_port_id;
@@ -1592,9 +1597,10 @@ static int lock_shared_bus_strict(O1_WIFI_ADAPTER *a, const char *who)
     if (!a->SharedSyncEvent) {
         UNICODE_STRING ev_name;
         RtlInitUnicodeString(&ev_name, L"\\BaseNamedObjects\\O1SpmiFfaSync");
-        for (unsigned att = 0u; att < 20u && !a->SharedSyncEvent; ++att) {
+        for (unsigned att = 0u; att < 100u && !a->SharedSyncEvent; ++att) {
+            if (__atomic_load_n(&a->StopFlag, __ATOMIC_ACQUIRE)) break;
             a->SharedSyncEvent = IoCreateSynchronizationEvent(&ev_name, &a->SharedSyncHandle);
-            if (!a->SharedSyncEvent) o1_sleep_ms(50);
+            if (!a->SharedSyncEvent) o1_sleep_ms(100);
         }
     }
     if (!a->SharedSyncEvent) {
@@ -1839,6 +1845,10 @@ static int mt6639_wfsys_sw_rst(O1_WIFI_ADAPTER *a)
     a->tx0_active = 0;
     a->dma_started = 0;
     a->domain_sent = 0;
+    a->cap_queried = 0;
+    a->coex_degraded = 0;
+    a->coex_recovered_pending = 0;
+    a->last_coex_b30 = 0u;
     a->bss_active = 0;
     a->ch_granted = 0;
     a->keys_ready = 0;
@@ -1876,7 +1886,7 @@ static uint32_t mt6639_mcu_init_crs(O1_WIFI_ADAPTER *a)
     return rom;
 }
 
-static void mt6639_setup_mcu_emi(O1_WIFI_ADAPTER *a)
+static int mt6639_setup_mcu_emi(O1_WIFI_ADAPTER *a)
 {
     /* Matches stock mt6639SetupMcuEmiAddr(): 12 MiB EMI at bus 0xBE000000 via RC1 iATU Region 1 (1 MiB aligned) */
     if (!a->emi_va) {
@@ -1904,7 +1914,7 @@ static void mt6639_setup_mcu_emi(O1_WIFI_ADAPTER *a)
     }
     if (!a->emi_va || !a->emi_sz) {
         wlog_str("emi alloc_fail\r\n");
-        return;
+        return 0;
     }
     int iatu_ok = atu_inbound_reg(a, 1u, MCU_EMI_BUS_BASE, a->emi_pa, a->emi_sz);
     uint32_t rb_tgt = rd32(a->atu + 1u * 0x200u + 0x100u, 0x14u);
@@ -1917,6 +1927,7 @@ static void mt6639_setup_mcu_emi(O1_WIFI_ADAPTER *a)
     wlog_str(" rb="); wlog_hex(rb_tgt);
     wlog_str(" sz="); wlog_hex(a->emi_sz);
     wlog_str(" cr="); wlog_hex(rb_base); wlog_str("/"); wlog_hex(rb_sz); wlog_str("\r\n");
+    return iatu_ok ? 1 : 0;
 }
 
 static int ensure_pcie_pll(O1_WIFI_ADAPTER *a)
@@ -1963,20 +1974,41 @@ static void pcie1_hard_reset_chip(O1_WIFI_ADAPTER *a, const char *reason)
         a->bme_on = 0;
     }
 
-    /* 2. Disable RC1 LTSSM, pull PERST# LOW, and pulse WF_RST_N (GPIO4 bit 0) LOW->HIGH without dropping shared PMIC */
-    if (a->ctrl) rmw32(a->ctrl, 0x18u, 1u, 0u);
-    if (pcie_map_all(a)) {
-        uintptr_t gpio7 = a->gpio + 0x200u;
-        rmw32(a->hss2Iom, 0x10u, 7u, 0u);
-        gpio_out(gpio7, 8u, 0);
-        o1_sleep_ms(20);
-
+    /* 2. Disable RC1 LTSSM, pull PERST# LOW, and pulse WF_RST_N (GPIO4 bit 0) LOW->HIGH without dropping shared PMIC.
+     *    CRITICAL: NEVER touch a->ctrl or a->hss2Iom when HSS2/PCIe1 is unpowered (causes instant ARM64 SError 0x124)! */
+    int hss2_live = (a->pcie_up != 0);
+    if (!hss2_live && a->hss2Crg) {
+        uint32_t pll_st = rd32(a->hss2Crg, 0x330u);
+        uint32_t rst_ro = rd32(a->hss2Crg, 0xA8u);
+        if ((pll_st & 1u) != 0u && pll_st != 0xFFFFFFFFu &&
+            rst_ro != 0xFFFFFFFFu && (rst_ro & O1_HSS2_PCIE1_NEED_MASK) == O1_HSS2_PCIE1_NEED_MASK) {
+            hss2_live = 1;
+        }
+    }
+    if (hss2_live) {
+        if (a->ctrl) rmw32(a->ctrl, 0x18u, 1u, 0u);
+        if (pcie_map_all(a)) {
+            uintptr_t gpio7 = a->gpio + 0x200u;
+            rmw32(a->hss2Iom, 0x10u, 7u, 0u);
+            gpio_out(gpio7, 8u, 0);
+            o1_sleep_ms(20);
+        }
+    }
+    if (a->SharedSyncEvent && pcie_map_all(a)) {
         uintptr_t gpio4 = a->gpio + 0x80u;
-        peri_rmw32(a->periIom, 0xCCu, 7u, 0u); peri_rmw32(a->periIoc, 0x60u, 0xFFu, 0x10u);
-        gpio_out(gpio4, 0u, 0);
-        o1_sleep_ms(50);
-        gpio_out(gpio4, 0u, 1);
-        o1_sleep_ms(50);
+        int locked_rst = lock_shared_bus_strict(a, "wf_rst");
+        if (locked_rst) {
+            /* Only pulse WF_RST_N if Connsys v3 PMIC_EN is already HIGH; never leave WF_RST_N=1 while PMIC_EN=0
+             * and hold O1SpmiFfaSync across the pulse so o1bt cannot observe WF_RST_N=0 and drop PMIC_EN! */
+            if ((rd32(gpio4, 0x50u) & (1u << 2)) != 0u) {
+                peri_rmw32(a->periIom, 0xCCu, 7u, 0u); peri_rmw32(a->periIoc, 0x60u, 0xFFu, 0x10u);
+                gpio_out(gpio4, 0u, 0);
+                o1_sleep_ms(50);
+                gpio_out(gpio4, 0u, 1);
+                o1_sleep_ms(50);
+            }
+            unlock_shared_bus(a);
+        }
     }
 
     /* 3. Clear all cached link/DMA/FW state so next bring-up MUST re-train PCIe & reload FW */
@@ -1986,6 +2018,10 @@ static void pcie1_hard_reset_chip(O1_WIFI_ADAPTER *a, const char *reason)
     a->tx0_active = 0;
     a->dma_started = 0;
     a->domain_sent = 0;
+    a->cap_queried = 0;
+    a->coex_degraded = 0;
+    a->coex_recovered_pending = 0;
+    a->last_coex_b30 = 0u;
     a->bss_active = 0;
     a->need_tx0_reset = 0;
     a->ch_granted = 0;
@@ -2077,19 +2113,24 @@ static int pcie1_bringup(O1_WIFI_ADAPTER *a)
      *    + btmtk_proj_sp.c L522-525 & L1626:
      *    Serialized with o1bt via O1SpmiFfaSync!
      *    If o1bt (Stage-2 BTHX auto-boot) ALREADY brought up PMIC_EN=1 & BT_RST_N=1 before Wi-Fi's
-     *    first scan, NEVER toggle BT_RST_N, GPIO_084, GPIO_035/036, UART3_4, or PMIC_EN — ONLY pulse
+     *    first scan, NEVER toggle BT_RST_N, GPIO_084, GPIO_035/036, UART3_4, or PMIC_EN 鈥?ONLY pulse
      *    WF_RST_N (GPIO_113) 0->1 (exact Android second-radio power-on sequence)! */
     int locked_c3 = lock_shared_bus_strict(a, "connv3");
+    if (!locked_c3) {
+        o1_strcpy_n(a->detail, sizeof(a->detail), "connv3_lock_fail");
+        wlog_flush();
+        return 0;
+    }
     uint32_t g4_pre = rd32(gpio4, 0x50u);
-    int bt_already_up = (((g4_pre & (1u << 2)) != 0u) && ((g4_pre & (1u << 1)) != 0u));
+    int pmic_already_up = ((g4_pre & (1u << 2)) != 0u);
 
-    if (bt_already_up) {
+    if (pmic_already_up) {
         peri_rmw32(a->periIom, 0xCCu, 7u, 0u); peri_rmw32(a->periIoc, 0x60u, 0xFFu, 0x10u);
         gpio_out(gpio4, 0u, 0);
         o1_sleep_ms(20);
         gpio_out(gpio4, 0u, 1);
-        o1_sleep_ms(30);
-        wlog_str("connv3_bt_already_up=1\r\n");
+        o1_sleep_ms(50);
+        wlog_str("connv3_pmic_already_up=1 g4="); wlog_hex(g4_pre); wlog_str("\r\n");
     } else {
         /* 1a. bt-find-my-phone (GPIO_084 = GPIO3 bit 3): pulse HIGH 5ms -> LOW (leave PowerOffBLE) */
         peri_rmw32(a->periIom, 0x74u, 7u, 0u); peri_rmw32(a->periIoc, 0x08u, 0xFFu, 0x10u);
@@ -2266,20 +2307,21 @@ static int pcie1_bringup(O1_WIFI_ADAPTER *a)
     rmw32(a->dbi, 0x8BCu, 1u, 0u);
     wr32(a->ctrl, 0x1008u, 0u); wr32(a->ctrl, 0x1018u, 1u);
     wr32(a->ctrl, 0x1028u, 0xC01u); wr32(a->ctrl, 0x1038u, 0u);
-    if (!wait_bit(a->ctrl, 0x1B8u, 1u, 1u, 1000u, 1000u)) { o1_strcpy_n(a->detail, sizeof(a->detail), "phy_not_ready"); return 0; }
+    if (!wait_bit(a->ctrl, 0x1B8u, 1u, 1u, 1000u, 1000u)) { a->force_hard_reset = 1; o1_strcpy_n(a->detail, sizeof(a->detail), "phy_not_ready"); return 0; }
     rmw32(a->ctrl, 0x18u, 0u, 1u);
     int linked = 0;
     for (uint32_t i = 0; i < 1500u; ++i) {
         if ((rd32(a->ctrl, 0x1B0u) & 0x20u) && (rd32(a->ctrl, 0x1B4u) & 1u)) { linked = 1; break; }
         KeStallExecutionProcessor(200);
     }
-    if (!linked) { o1_strcpy_n(a->detail, sizeof(a->detail), "pcie_link_timeout"); return 0; }
+    if (!linked) { a->force_hard_reset = 1; o1_strcpy_n(a->detail, sizeof(a->detail), "pcie_link_timeout"); return 0; }
 
     if (!atu_outbound(a->atu, 0u, 4u, 0xD7A00000u, 0xD7A1FFFFu, 0x01000000u, a->dbi_ver) ||
         !atu_outbound(a->atu, 2u, 0u, 0xDC000000u, 0xDDFFFFFFu, 0xDC000000u, a->dbi_ver)) {
+        a->force_hard_reset = 1;
         o1_strcpy_n(a->detail, sizeof(a->detail), "atu_outbound_fail"); return 0;
     }
-    if (rd32(a->cfg, 0x00u) != 0x663914C3u) { o1_strcpy_n(a->detail, sizeof(a->detail), "vid_did_mismatch"); return 0; }
+    if (rd32(a->cfg, 0x00u) != 0x663914C3u) { a->force_hard_reset = 1; o1_strcpy_n(a->detail, sizeof(a->detail), "vid_did_mismatch"); return 0; }
     wr32(a->cfg, 0x10u, 0xDC000000u); wr32(a->cfg, 0x14u, 0u);
     wr32(a->cfg, 0x18u, 0xDC200000u); wr32(a->cfg, 0x1Cu, 0u);
     rmw32(a->cfg, 0x04u, 4u, 2u);
@@ -2313,7 +2355,16 @@ static int pcie1_bringup(O1_WIFI_ADAPTER *a)
             o1_sleep_ms(1);
         }
     }
-    if ((lp0 & 4u) != 0 || rd32(a->bar0, 0x00101000u) != 0x03010002u) {
+    uint32_t hif_id = 0u;
+    if ((lp0 & 4u) == 0u) {
+        for (unsigned i = 0; i < 20u; ++i) {
+            hif_id = rd32(a->bar0, 0x00101000u);
+            if (hif_id == 0x03010002u) break;
+            KeStallExecutionProcessor(1000);
+        }
+    }
+    if ((lp0 & 4u) != 0 || hif_id != 0x03010002u) {
+        a->force_hard_reset = 1;
         o1_strcpy_n(a->detail, sizeof(a->detail), "mt6639_own_fail"); return 0;
     }
     mt6639_mcu_init_crs(a);
@@ -2585,7 +2636,7 @@ static void fill_connfem_com_and_laa(uint8_t *dst)
  *   1) INIT_CMD_ID_PHY_ACTION (0x08) tag=COM_FEM: [NVRAM(0x140 B) + COM_FEM(116 B) + LAA(40 B)] -> LEN 560
  *   2) INIT_CMD_ID_PHY_ACTION (0x08) tag=CAL (FORCE_CAL_REQ): [CAL(4 B) + NVRAM + COM_FEM + LAA] -> LEN 568 (~1.9s)
  */
-static void send_phy_action_connfem(O1_WIFI_ADAPTER *a)
+static int send_phy_action_connfem(O1_WIFI_ADAPTER *a)
 {
     load_nvram_file(a);
     uint8_t nv_precal[512];
@@ -2651,6 +2702,7 @@ static void send_phy_action_connfem(O1_WIFI_ADAPTER *a)
         wlog_str("/"); wlog_hex(get_le32(rx + 0x3Cu));
     }
     wlog_str("\r\n");
+    return (ok1 && ok2) ? 1 : 0;
 }
 
 static uint8_t *read_kernel_file(const WCHAR *nt_path, size_t *out_len, size_t max_bytes)
@@ -2662,9 +2714,19 @@ static uint8_t *read_kernel_file(const WCHAR *nt_path, size_t *out_len, size_t m
     oa.Length = sizeof(oa); oa.ObjectName = &us; oa.Attributes = 0x00000240u;
     HANDLE hf = NULL;
     IO_STATUS_BLOCK iosb;
-    memset(&iosb, 0, sizeof(iosb));
-    NTSTATUS st = ZwCreateFile(&hf, 0x80100080u, &oa, &iosb, NULL, 0x80u, 1u, 1u, 0x20u, NULL, 0);
-    if (!NT_SUCCESS(st)) return NULL;
+    NTSTATUS st = (NTSTATUS)0xC0000001L;
+    for (unsigned att = 0u; att < 15u; ++att) {
+        memset(&iosb, 0, sizeof(iosb));
+        hf = NULL;
+        /* ShareAccess = 7 (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) */
+        st = ZwCreateFile(&hf, 0x80100080u, &oa, &iosb, NULL, 0x80u, 7u, 1u, 0x20u, NULL, 0);
+        if (NT_SUCCESS(st) && hf) break;
+        o1_sleep_ms(100);
+    }
+    if (!NT_SUCCESS(st) || !hf) {
+        wlog_str("kfile_open fail st="); wlog_hex((uint32_t)st); wlog_str("\r\n");
+        return NULL;
+    }
     struct { LONGLONG alloc; LONGLONG eof; ULONG links; BOOLEAN del; BOOLEAN dir; } fsi;
     memset(&fsi, 0, sizeof(fsi));
     st = ZwQueryInformationFile(hf, &iosb, &fsi, sizeof(fsi), 5u);
@@ -2713,6 +2775,8 @@ static int upload_raw_fwdl(O1_WIFI_ADAPTER *a, const uint8_t *data, uint32_t len
 
 static int switch_to_tx0_dmashdl(O1_WIFI_ADAPTER *a);
 static void dump_hw_state(O1_WIFI_ADAPTER *a, const char *tag);
+static void query_nic_mac(O1_WIFI_ADAPTER *a);
+static int send_domain_info_cn(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp);
 
 static int wfdma_bringup_and_load_fw(O1_WIFI_ADAPTER *a)
 {
@@ -2789,7 +2853,12 @@ static int wfdma_bringup_and_load_fw(O1_WIFI_ADAPTER *a)
         wlog_str(" rb="); wlog_hex(rb_tgt); wlog_str("\r\n");
     }
     a->dev_base = INBOUND_BUS_BASE;
-    mt6639_setup_mcu_emi(a);
+    if (!mt6639_setup_mcu_emi(a)) {
+        o1_strcpy_n(a->detail, sizeof(a->detail), "emi_setup_fail");
+        a->force_hard_reset = 1;
+        pcie1_hard_reset_chip(a, "emi_setup_fail");
+        return 0;
+    }
 
     wr32(a->bar0, REG_RST_DTX, 0xFFFFFFFFu);
     wr32(a->bar0, REG_RST_DRX, 0xFFFFFFFFu);
@@ -2821,10 +2890,25 @@ static int wfdma_bringup_and_load_fw(O1_WIFI_ADAPTER *a)
     a->dma_started = 1;
     KeStallExecutionProcessor(100);
 
+    /* Stock MediaTek wlanDownloadPatch(): retry when sem_st == 0 (held concurrently by o1bt at cold boot!) */
     uint8_t sem_req[4]; put_le32(sem_req, 1u);
     uint8_t sem_st = 0xFFu;
-    int sem_ok = send_init_cmd(a, 0x10u, sem_req, 4u, 0x04u, &sem_st, 250u);
-    wlog_str("fwdl sem ok="); wlog_hex((uint32_t)sem_ok); wlog_str(" st="); wlog_hex(sem_st); wlog_str("\r\n");
+    int sem_ok = 0;
+    unsigned sem_tries = 0u;
+    for (sem_tries = 1u; sem_tries <= 40u; ++sem_tries) {
+        if (__atomic_load_n(&a->StopFlag, __ATOMIC_ACQUIRE)) break;
+        sem_st = 0xFFu;
+        sem_ok = send_init_cmd(a, 0x10u, sem_req, 4u, 0x04u, &sem_st, 250u);
+        if (!sem_ok || sem_st == 1u || sem_st == 2u) break;
+        if (sem_st == 0u) {
+            o1_sleep_ms(100);
+            continue;
+        }
+        break;
+    }
+    wlog_str("fwdl sem ok="); wlog_hex((uint32_t)sem_ok);
+    wlog_str(" st="); wlog_hex(sem_st);
+    wlog_str(" try="); wlog_hex(sem_tries); wlog_str("\r\n");
     if (!sem_ok || (sem_st != 1u && sem_st != 2u)) {
         o1_strcpy_n(a->detail, sizeof(a->detail), "fw_sem_fail");
         dump_hw_state(a, "sem_fail");
@@ -2881,7 +2965,13 @@ static int wfdma_bringup_and_load_fw(O1_WIFI_ADAPTER *a)
         return 0;
     }
 
-    send_phy_action_connfem(a);
+    if (!send_phy_action_connfem(a)) {
+        o1_strcpy_n(a->detail, sizeof(a->detail), "fw_connfem_fail");
+        dump_hw_state(a, "connfem_fail");
+        a->force_hard_reset = 1;
+        pcie1_hard_reset_chip(a, "fw_connfem_fail");
+        return 0;
+    }
 
     size_t rlen = 0;
     uint8_t *rbuf = read_kernel_file(L"\\SystemRoot\\System32\\drivers\\mt6639_ram.bin", &rlen, 2u * 1024u * 1024u);
@@ -2944,10 +3034,27 @@ static int wfdma_bringup_and_load_fw(O1_WIFI_ADAPTER *a)
         pcie1_hard_reset_chip(a, "fw_ram_start_fail");
         return 0;
     }
-    a->fw_ready = 1;
-    /* Match stock halHifSwInfoInit + mt6639WpdmaConfig: enable DMASHDL + stock WPDMA_GLO_CFG immediately */
+    /* Match stock halHifSwInfoInit + mt6639WpdmaConfig: enable DMASHDL + stock WPDMA_GLO_CFG BEFORE marking fw_ready */
     if (!switch_to_tx0_dmashdl(a)) {
         wlog_str("post_fw tx0_sw_fail\r\n");
+        o1_strcpy_n(a->detail, sizeof(a->detail), "post_fw_tx0_fail");
+        dump_hw_state(a, "tx0_sw_fail");
+        a->force_hard_reset = 1;
+        pcie1_hard_reset_chip(a, "post_fw_tx0_fail");
+        return 0;
+    }
+    a->fw_ready = 1;
+    /* Complete cold-boot FW init (capability, basic config, CN domain, NVRAM frags, DBDC/MBMC)
+     * immediately so an early WDI scan abort never leaves FW half-initialized before first connect. */
+    query_nic_mac(a);
+    if (!send_domain_info_cn(a, get_rx_tmp(a))) {
+        wlog_str("post_fw domain_fail\r\n");
+        a->fw_ready = 0;
+        o1_strcpy_n(a->detail, sizeof(a->detail), "post_fw_dom_fail");
+        dump_hw_state(a, "dom_fail");
+        a->force_hard_reset = 1;
+        pcie1_hard_reset_chip(a, "post_fw_dom_fail");
+        return 0;
     }
     return 1;
 }
@@ -3027,7 +3134,7 @@ static void dump_hw_state(O1_WIFI_ADAPTER *a, const char *tag)
     wlog_str("\r\n");
 }
 
-static void send_domain_info_cn(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp);
+static int send_domain_info_cn(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp);
 static void handle_ba_offload_event(O1_WIFI_ADAPTER *a, const uint8_t *rx_tmp, uint32_t rl);
 
 static int submit_uni_cmd(O1_WIFI_ADAPTER *a, uint16_t cid, uint8_t opt,
@@ -3084,6 +3191,19 @@ static int submit_uni_cmd(O1_WIFI_ADAPTER *a, uint16_t cid, uint8_t opt,
             handle_ba_offload_event(a, rx_buf, rl);
             continue;
         }
+#ifdef O1WIFI_WDI_MODE
+        if (eid == 0x91u && rl >= 0x34u) {
+            uint32_t cb30 = get_le32(rx_buf + 0x30u);
+            int was_deg = a->coex_degraded;
+            a->last_coex_b30 = cb30;
+            if (o1w_coex_b30_is_degraded(cb30)) {
+                a->coex_degraded = 1;
+            } else if (o1w_coex_b30_is_normal(cb30)) {
+                a->coex_degraded = 0;
+                if (was_deg && a->state == O1WIFI_STATE_CONNECTED) a->coex_recovered_pending = 1;
+            }
+        }
+#endif
         wlog_str("rx6 cid="); wlog_hex(cid); wlog_str(" eid="); wlog_hex(eid);
         wlog_str(" seq="); wlog_hex(eseq); wlog_str("/"); wlog_hex(seq);
         wlog_str(" rl="); wlog_hex(rl);
@@ -3136,9 +3256,9 @@ static int submit_uni_cmd(O1_WIFI_ADAPTER *a, uint16_t cid, uint8_t opt,
     return 0;
 }
 
-static void send_domain_info_cn(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp)
+static int send_domain_info_cn(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp)
 {
-    if (a->domain_sent) return;
+    if (a->domain_sent) return 1;
     /*
      * First send stock UNI_CMD_ID_WSYS_CONFIG (0x0B) TAG_FW_BASIC_CONFIG (tag=3),
      * matching wlanUpdateBasicConfig() (rx/tx checksum offload=0, assert_path=0).
@@ -3233,13 +3353,16 @@ static void send_domain_info_cn(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp)
     int mok = submit_uni_cmd(a, 0x0028u, 0x06u, mbmc, sizeof(mbmc), 0x28u, &mst, rx_tmp, RX_EVT_SLOT_SZ, &mrl, 400u, 0);
     wlog_str("mbmc ok="); wlog_hex((uint32_t)mok); wlog_str(" rl="); wlog_hex(mrl); wlog_str("\r\n");
 
-    a->domain_sent = 1;
+    if (bok && ok && mok) {
+        a->domain_sent = 1;
+        return 1;
+    }
+    return 0;
 }
 
 static void query_nic_mac(O1_WIFI_ADAPTER *a)
 {
     if (a->cap_queried) return;
-    a->cap_queried = 1;
     uint8_t *rx_tmp = get_rx_tmp(a);
     uint8_t *buf = a->tx_cmd.bufs + (size_t)a->tx_cmd.cidx * a->tx_cmd.slot_sz;
     memset(buf, 0, 0x38u);
@@ -3264,6 +3387,7 @@ static void query_nic_mac(O1_WIFI_ADAPTER *a)
         }
         wlog_str("\r\n");
         if (rl < 0x34u || (dw0 >> 27) != 7u || ((dw0 >> 16) & 0x380Fu) != 0x3800u || rx_tmp[0x24u] != 0x43u) continue;
+        a->cap_queried = 1;
         uint32_t end = 0x20u + get_le16(rx_tmp + 0x20u);
         if (end > rl) end = rl;
         int saw_tag8 = 0;
@@ -3620,6 +3744,10 @@ static void write_diag_log(O1_WIFI_ADAPTER *a, const char *tag, uint32_t v1, uin
     o1_fmt_append_hex(a->detail, sizeof(a->detail), &dp, v4);
 }
 
+#ifdef O1WIFI_WDI_MODE
+static int wdi_scan_should_abort(O1_WIFI_ADAPTER *a);
+#endif
+
 static int run_full_scan(O1_WIFI_ADAPTER *a, const uint8_t *dir_ssid, uint8_t dir_len)
 {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&a->Lock);
@@ -3642,19 +3770,19 @@ static int run_full_scan(O1_WIFI_ADAPTER *a, const uint8_t *dir_ssid, uint8_t di
     int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0;
     d0 = run_scan_batch(a, ch24, 13u, dir_ssid, dir_len, 100u);
 #ifdef O1WIFI_WDI_MODE
-    if (__atomic_load_n(&a->wdi_abort_scan, __ATOMIC_ACQUIRE)) return d0;
+    if (wdi_scan_should_abort(a)) return d0;
 #endif
     d1 = run_scan_batch(a, ch5h, 5u, dir_ssid, dir_len, dw);
 #ifdef O1WIFI_WDI_MODE
-    if (__atomic_load_n(&a->wdi_abort_scan, __ATOMIC_ACQUIRE)) return (d0 || d1);
+    if (wdi_scan_should_abort(a)) return (d0 || d1);
 #endif
     d2 = run_scan_batch(a, ch5l, 4u, dir_ssid, dir_len, dw);
 #ifdef O1WIFI_WDI_MODE
-    if (__atomic_load_n(&a->wdi_abort_scan, __ATOMIC_ACQUIRE)) return (d0 || d1 || d2);
+    if (wdi_scan_should_abort(a)) return (d0 || d1 || d2);
 #endif
     d3 = run_scan_batch(a, ch5m, 4u, dir_ssid, dir_len, 110u);
 #ifdef O1WIFI_WDI_MODE
-    if (__atomic_load_n(&a->wdi_abort_scan, __ATOMIC_ACQUIRE)) return (d0 || d1 || d2 || d3);
+    if (wdi_scan_should_abort(a)) return (d0 || d1 || d2 || d3);
 #endif
     d4 = run_scan_batch(a, ch5u, 11u, dir_ssid, dir_len, 100u);
     return (d0 || d1 || d2 || d3 || d4);
@@ -4272,7 +4400,7 @@ static int cmd_bss_update(O1_WIFI_ADAPTER *a, const SCAN_ENTRY *ap, int post_ass
 {
     /*
      * Matches stock nicUpdateBssEx() + nicUniCmdSetBssInfo() (nic.c:2646, nic_uni_cmd_event.c:2415-2785):
-     *   - ucDbdcIdx = 0xFF (ENUM_BAND_AUTO — stock always passes AUTO here!)
+     *   - ucDbdcIdx = 0xFF (ENUM_BAND_AUTO 鈥?stock always passes AUTO here!)
      *   - u2StaRecIdxOfAP = post_assoc ? O1_WTBL_AP_IDX : O1_WTBL_SIZE (32, matching secGetWlanIdxByStaIdx)
      *   - Includes BASIC + RLM + PROTECT + IFS_TIME + RATE + optional SEC + MLD
      */
@@ -4976,16 +5104,31 @@ static uint32_t drain_rx_evt_connected(O1_WIFI_ADAPTER *a, uint8_t *rx_tmp, uint
                     a->sleep_ev_logged++;
                     wlog_str("fw_sleep b34="); wlog_hex((rl >= 0x38u) ? get_le32(rx_tmp + 0x34u) : 0u); wlog_str("\r\n");
                 }
-            } else if (a->fw_ev_logged < 32u && (eid != 4u || a->fw_ev_logged < 8u)) {
-                a->fw_ev_logged++;
-                wlog_str("fw_ev eid="); wlog_hex(eid); wlog_str(" rl="); wlog_hex(rl);
-                if (rl >= 0x34u) { wlog_str(" b30="); wlog_hex(get_le32(rx_tmp + 0x30u)); }
-                if (rl >= 0x38u) { wlog_str(" b34="); wlog_hex(get_le32(rx_tmp + 0x34u)); }
-                if (eid == 4u && rl > 0x38u) {
-                    uint32_t mlen = rl - 0x38u; if (mlen > 64u) mlen = 64u;
-                    wlog_str(" ["); wlog_ascii_sanitized(rx_tmp + 0x38u, mlen); wlog_str("]");
+            } else {
+#ifdef O1WIFI_WDI_MODE
+                if (eid == 0x91u && rl >= 0x34u) {
+                    uint32_t cb30 = get_le32(rx_tmp + 0x30u);
+                    int was_deg = a->coex_degraded;
+                    a->last_coex_b30 = cb30;
+                    if (o1w_coex_b30_is_degraded(cb30)) {
+                        a->coex_degraded = 1;
+                    } else if (o1w_coex_b30_is_normal(cb30)) {
+                        a->coex_degraded = 0;
+                        if (was_deg && a->state == O1WIFI_STATE_CONNECTED) a->coex_recovered_pending = 1;
+                    }
                 }
-                wlog_str("\r\n");
+#endif
+                if (a->fw_ev_logged < 32u && (eid != 4u || a->fw_ev_logged < 8u)) {
+                    a->fw_ev_logged++;
+                    wlog_str("fw_ev eid="); wlog_hex(eid); wlog_str(" rl="); wlog_hex(rl);
+                    if (rl >= 0x34u) { wlog_str(" b30="); wlog_hex(get_le32(rx_tmp + 0x30u)); }
+                    if (rl >= 0x38u) { wlog_str(" b34="); wlog_hex(get_le32(rx_tmp + 0x34u)); }
+                    if (eid == 4u && rl > 0x38u) {
+                        uint32_t mlen = rl - 0x38u; if (mlen > 64u) mlen = 64u;
+                        wlog_str(" ["); wlog_ascii_sanitized(rx_tmp + 0x38u, mlen); wlog_str("]");
+                    }
+                    wlog_str("\r\n");
+                }
             }
         }
     }
@@ -5504,6 +5647,8 @@ static int execute_join(O1_WIFI_ADAPTER *a)
 }
 #endif
 
+static int wfdma_bringup_with_retry(O1_WIFI_ADAPTER *a, uint32_t max_tries);
+
 static void wifi_worker_thread(PVOID ctx)
 {
     O1_WIFI_ADAPTER *a = (O1_WIFI_ADAPTER *)ctx;
@@ -5558,15 +5703,33 @@ static void wifi_worker_thread(PVOID ctx)
             continue;
         }
         if (!prewarm_done && !a->fw_ready) {
-            /* Pre-warm MT6639 FW once shortly after boot so first WDI_TASK_SCAN completes in <2s */
-            prewarm_done = 1;
-            LONGLONG pw_to = -12000000LL; /* 1.2s wait; wakes immediately if OS sends a command */
+            /* Pre-warm MT6639 FW only AFTER wdi_post_restart clears Paused AND \BaseNamedObjects
+             * is ready (O1SpmiFfaSync can be created/opened), so we never run during early kernel
+             * boot before smss.exe and never block WDI init OIDs. */
+            if (__atomic_load_n(&a->Paused, __ATOMIC_ACQUIRE)) {
+                LONGLONG pw_to = -2000000LL; /* 200ms */
+                KeWaitForSingleObject(&a->WakeEvent, 0, 0, 0, &pw_to);
+                continue;
+            }
+            if (!a->SharedSyncEvent) {
+                UNICODE_STRING ev_name;
+                RtlInitUnicodeString(&ev_name, L"\\BaseNamedObjects\\O1SpmiFfaSync");
+                a->SharedSyncEvent = IoCreateSynchronizationEvent(&ev_name, &a->SharedSyncHandle);
+                if (!a->SharedSyncEvent) {
+                    LONGLONG pw_to = -5000000LL; /* 500ms retry until \BaseNamedObjects exists */
+                    KeWaitForSingleObject(&a->WakeEvent, 0, 0, 0, &pw_to);
+                    continue;
+                }
+            }
+            LONGLONG pw_to = -2000000LL; /* 200ms idle settle; wakes immediately on any OS command */
             KeWaitForSingleObject(&a->WakeEvent, 0, 0, 0, &pw_to);
             if (!__atomic_load_n(&a->StopFlag, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&a->Paused, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&a->wdi_cmd_type, __ATOMIC_ACQUIRE) == 0 &&
                 a->wdi_m4_cnt == 0u && !a->fw_ready) {
+                prewarm_done = 1;
                 wlog_str("wdi_prewarm start\r\n"); wlog_flush();
-                int pw_ok = wfdma_bringup_and_load_fw(a);
+                int pw_ok = wfdma_bringup_with_retry(a, 2u);
                 wlog_str("wdi_prewarm ok="); wlog_hex((uint32_t)pw_ok); wlog_str("\r\n"); wlog_flush();
             }
             continue;
@@ -5784,6 +5947,48 @@ static void wifi_worker_thread(PVOID ctx)
                 a->wd_stall_qpc = 0;
             }
 
+#ifdef O1WIFI_WDI_MODE
+            /* 5b. Cold-boot BT-WiFi coex degraded-RX (eid=0x91 b30=0x10100) detection & clean recovery */
+            if (a->coex_recovered_pending && a->fw_ready) {
+                a->coex_recovered_pending = 0;
+                wlog_str("wdi_coex_norm b30="); wlog_hex(a->last_coex_b30); wlog_str("\r\n"); wlog_flush();
+                cmd_set_ps_cam(a, rx_tmp);
+                if (a->use_qos) {
+                    cmd_update_edca(a, &a->cur_ap, rx_tmp);
+                    cmd_set_ampdu_global(a, rx_tmp);
+                }
+            } else if (!a->deauth_seen && a->keys_ready && a->post_4way_done &&
+                       a->keys_ready_qpc != 0 && a->qpc_freq > 0 && a->coex_degraded) {
+                LONGLONG dt_qpc = now_qpc - a->keys_ready_qpc;
+                uint32_t elapsed_ms = (dt_qpc > 0) ? (uint32_t)(((ULONGLONG)dt_qpc * 1000ULL) / (ULONGLONG)a->qpc_freq) : 0u;
+                uint32_t dtx = (a->tx_pkts >= a->keys_ready_tx_pkts) ? (uint32_t)(a->tx_pkts - a->keys_ready_tx_pkts) : 0u;
+                uint32_t drx = (a->rx_pkts >= a->keys_ready_rx_pkts) ? (uint32_t)(a->rx_pkts - a->keys_ready_rx_pkts) : 0u;
+                if (o1w_coex_should_refresh_bss(O1W_TRUE, a->coex_bss_refresh_done ? O1W_TRUE : O1W_FALSE,
+                                                elapsed_ms, dtx, drx, a->last_rxv0)) {
+                    a->coex_bss_refresh_done = 1;
+                    wlog_str("wdi_coex_bss_ref b30="); wlog_hex(a->last_coex_b30);
+                    wlog_str(" tx="); wlog_hex(dtx); wlog_str(" rx="); wlog_hex(drx);
+                    wlog_str(" rxv="); wlog_hex(a->last_rxv0); wlog_str("\r\n"); wlog_flush();
+                    (void)cmd_bss_update(a, &a->cur_ap, 1, a->use_enc, rx_tmp);
+                    cmd_set_ps_cam(a, rx_tmp);
+                    if (a->use_qos) {
+                        cmd_update_edca(a, &a->cur_ap, rx_tmp);
+                        cmd_set_ampdu_global(a, rx_tmp);
+                    }
+                } else if (o1w_coex_should_recover_stall(O1W_TRUE,
+                                                         a->coex_bss_refresh_done ? O1W_TRUE : O1W_FALSE,
+                                                         a->cold_reassoc_tried ? O1W_TRUE : O1W_FALSE,
+                                                         elapsed_ms, dtx, drx, a->last_rxv0, a->rx_ba_st.bar)) {
+                    a->cold_reassoc_tried = 1;
+                    wlog_str("wdi_coex_stall_rec b30="); wlog_hex(a->last_coex_b30);
+                    wlog_str(" tx="); wlog_hex(dtx); wlog_str(" rx="); wlog_hex(drx);
+                    wlog_str(" rxv="); wlog_hex(a->last_rxv0); wlog_str("\r\n"); wlog_flush();
+                    send_deauth_polite(a);
+                    a->deauth_seen = 1;
+                }
+            }
+#endif
+
             /* 6. Clean deauth/stall recovery: tear down stale WTBL/BSS/TX0 and auto-rejoin cleanly */
             if (a->deauth_seen) {
                 a->deauth_seen = 0;
@@ -5881,6 +6086,7 @@ static void wifi_worker_thread(PVOID ctx)
                 dump_tx0_dsh(a, "st");
                 wlog_flush();
                 if (tot >= 500u && a->auto_rejoin_left < 2) a->auto_rejoin_left = 2;
+                if (tot >= 500u && a->last_rxv0 > 0x0Fu) a->cold_reassoc_tried = 0;
             }
 
 #ifdef O1WIFI_WDI_MODE
@@ -5950,21 +6156,59 @@ static int wdi_fw_is_dead(const O1_WIFI_ADAPTER *a)
     return 0;
 }
 
+static int wdi_scan_should_abort(O1_WIFI_ADAPTER *a)
+{
+    if (!__atomic_load_n(&a->wdi_abort_scan, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t atx = __atomic_load_n(&a->wdi_abort_scan_tx, __ATOMIC_ACQUIRE);
+    return (atx == 0u || atx == a->wdi_cmd_tx_id) ? 1 : 0;
+}
+
+static int wdi_scan_consume_abort(O1_WIFI_ADAPTER *a)
+{
+    if (!wdi_scan_should_abort(a)) return 0;
+    __atomic_store_n(&a->wdi_abort_scan, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&a->wdi_abort_scan_tx, 0u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int wfdma_bringup_with_retry(O1_WIFI_ADAPTER *a, uint32_t max_tries)
+{
+    if (a->fw_ready) return 1;
+    for (uint32_t t = 1u; t <= max_tries; ++t) {
+        if (__atomic_load_n(&a->StopFlag, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_shutting_down, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+        if (wfdma_bringup_and_load_fw(a)) return 1;
+        wlog_str("wf_bringup retry="); wlog_hex(t); wlog_str("/"); wlog_hex(max_tries);
+        wlog_str(" d="); wlog_str(a->detail); wlog_str("\r\n"); wlog_flush();
+        if (t < max_tries) {
+            if (!a->pcie_up && !a->SharedSyncEvent) {
+                o1_sleep_ms(500);
+            } else {
+                pcie1_hard_reset_chip(a, "cold_boot_retry");
+                o1_sleep_ms(250);
+            }
+        }
+    }
+    return 0;
+}
+
 static O1W_NDIS_STATUS wdi_worker_do_scan(O1_WIFI_ADAPTER *a)
 {
     wlog_str("wdi_scan start p="); wlog_hex(a->wdi_cmd_port_id);
     wlog_str(" tx="); wlog_hex(a->wdi_cmd_tx_id); wlog_str("\r\n"); wlog_flush();
-    if (__atomic_exchange_n(&a->wdi_abort_scan, 0, __ATOMIC_ACQ_REL)) {
+    if (wdi_scan_consume_abort(a)) {
         wlog_str("wdi_scan aborted_early\r\n"); wlog_flush();
         return O1W_NDIS_STATUS_REQUEST_ABORTED;
     }
     if (!a->fw_ready) {
-        if (!wfdma_bringup_and_load_fw(a)) {
+        if (!wfdma_bringup_with_retry(a, 2u)) {
             wlog_str("wdi_scan fw_fail\r\n"); wlog_flush();
             return O1W_NDIS_STATUS_FAILURE;
         }
     }
-    if (__atomic_exchange_n(&a->wdi_abort_scan, 0, __ATOMIC_ACQ_REL)) {
+    if (wdi_scan_consume_abort(a)) {
         wlog_str("wdi_scan aborted_pre\r\n"); wlog_flush();
         return O1W_NDIS_STATUS_REQUEST_ABORTED;
     }
@@ -5996,7 +6240,7 @@ static O1W_NDIS_STATUS wdi_worker_do_scan(O1_WIFI_ADAPTER *a)
             }
         }
         ok = run_full_scan(a, dir_ssid, dir_len);
-        if (!ok && !__atomic_load_n(&a->wdi_abort_scan, __ATOMIC_ACQUIRE)) {
+        if (!ok && !wdi_scan_should_abort(a)) {
             wlog_str("wdi_scan hang_recover\r\n"); wlog_flush();
             pcie1_hard_reset_chip(a, "scan_fw_hang");
             if (wfdma_bringup_and_load_fw(a)) {
@@ -6006,7 +6250,7 @@ static O1W_NDIS_STATUS wdi_worker_do_scan(O1_WIFI_ADAPTER *a)
         a->wd_stall_qpc = 0; /* Never let an off-channel scan trip the 4s TX stall watchdog */
         if (ok) a->last_scan_qpc = KeQueryPerformanceCounter(NULL);
     }
-    int aborted = (__atomic_exchange_n(&a->wdi_abort_scan, 0, __ATOMIC_ACQ_REL) != 0);
+    int aborted = wdi_scan_consume_abort(a);
     if (!use_cache) {
         wlog_str("wdi_scan ok="); wlog_hex((uint32_t)ok); wlog_str(" cnt="); wlog_hex(a->scan_cnt);
         if (aborted) wlog_str(" ABORTED");
@@ -6237,7 +6481,7 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
     if (a->fw_ready && wdi_fw_is_dead(a)) {
         pcie1_hard_reset_chip(a, "conn_fw_dead");
     }
-    if (!wfdma_bringup_and_load_fw(a)) return O1W_NDIS_STATUS_FAILURE;
+    if (!wfdma_bringup_with_retry(a, 2u)) return O1W_NDIS_STATUS_FAILURE;
     uint8_t *rx_tmp = get_rx_tmp(a);
     flush_tx_q(a);
     rx_ba_reset_all(a);
@@ -6314,6 +6558,8 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
     a->cur_ap = ap;
     a->use_enc = use_enc; a->use_qos = (ap.has_ht || ap.has_vht) ? 1 : 0;
     a->keys_ready = 0; a->post_4way_done = 0; a->addba_logged = 0;
+    a->coex_recovered_pending = 0; a->coex_bss_refresh_done = 0;
+    a->keys_ready_qpc = 0; a->keys_ready_tx_pkts = 0; a->keys_ready_rx_pkts = 0;
     a->sleep_ev_logged = 0; a->fw_ev_logged = 0; a->ba_ev_logged = 0;
     a->wdi_last_assoc_req_len = 0u; a->wdi_last_assoc_resp_len = 0u;
 
@@ -6536,6 +6782,11 @@ static O1W_NDIS_STATUS wdi_worker_do_connect(O1_WIFI_ADAPTER *a)
     a->rx_slab_hits = 0; a->rx_slab_fallback = 0;
     a->wd_last_tf = 0; a->wd_stall_qpc = 0;
     a->connect_qpc = KeQueryPerformanceCounter(NULL);
+    if (a->keys_ready) {
+        a->keys_ready_qpc = a->connect_qpc;
+        a->keys_ready_tx_pkts = a->tx_pkts;
+        a->keys_ready_rx_pkts = a->rx_pkts;
+    }
     a->last_stat_qpc = a->connect_qpc;
     a->stat_next_log = 100u;
     if (!a->timer_res_set) { (void)ExSetTimerResolution(5000u, 1); a->timer_res_set = 1; }
@@ -6604,6 +6855,10 @@ static O1W_NDIS_STATUS wdi_worker_do_disconnect(O1_WIFI_ADAPTER *a)
     a->keys_ready = 0;
     a->post_4way_done = 0;
     a->connect_qpc = 0;
+    a->keys_ready_qpc = 0;
+    a->coex_recovered_pending = 0;
+    a->coex_bss_refresh_done = 0;
+    a->cold_reassoc_tried = 0;
     a->deauth_seen = 0;
     a->state = O1WIFI_STATE_IDLE;
     return O1W_NDIS_STATUS_SUCCESS;
@@ -6629,9 +6884,18 @@ O1W_NDIS_STATUS o1w_worker_exec_cmd(O1_WIFI_ADAPTER *a, LONG cmd)
         if (a->fw_ready && wdi_fw_is_dead(a)) {
             pcie1_hard_reset_chip(a, "open_fw_dead");
         }
-        int ok = wfdma_bringup_and_load_fw(a);
-        wlog_str("wdi_open ok="); wlog_hex((uint32_t)ok); wlog_str("\r\n"); wlog_flush();
-        return ok ? O1W_NDIS_STATUS_SUCCESS : O1W_NDIS_STATUS_FAILURE;
+        int ok = wfdma_bringup_with_retry(a, 3u);
+        wlog_str("wdi_open ok="); wlog_hex((uint32_t)ok);
+        if (!ok) {
+            /* NEVER fail OID_WDI_TASK_OPEN permanently (Code 10) on early-boot BT/SPMI/NTFS races:
+             * succeed TASK_OPEN as long as MMIO maps cleanly; scan/connect/radio lazily bring up FW! */
+            int mapped = pcie_map_all(a);
+            wlog_str(" deferred=1 mapped="); wlog_hex((uint32_t)mapped);
+            wlog_str(" detail="); wlog_str(a->detail); wlog_str("\r\n"); wlog_flush();
+            return mapped ? O1W_NDIS_STATUS_SUCCESS : O1W_NDIS_STATUS_FAILURE;
+        }
+        wlog_str("\r\n"); wlog_flush();
+        return O1W_NDIS_STATUS_SUCCESS;
     } else if (cmd == 2) { /* hw_close */
         (void)wdi_worker_do_disconnect(a);
         a->last_scan_qpc = 0;
@@ -6672,6 +6936,9 @@ O1W_NDIS_STATUS o1w_worker_exec_cmd(O1_WIFI_ADAPTER *a, LONG cmd)
         int ok = cmd_install_key_ex(a, widx, peer, pw, (uint8_t)k->key_id, cipher, k->key_bytes, klen, rx_tmp);
         if (ok && pw) {
             a->keys_ready = 1;
+            a->keys_ready_qpc = KeQueryPerformanceCounter(NULL);
+            a->keys_ready_tx_pkts = a->tx_pkts;
+            a->keys_ready_rx_pkts = a->rx_pkts;
             if (!a->post_4way_done) {
                 /* Now that 4-way PTK is installed, release ch_priv and activate PS_CAM + EDCA + AMPDU */
                 abort_ch_priv(a, rx_tmp);
@@ -6771,16 +7038,29 @@ static O1W_NDIS_STATUS wdi_hw_set_radio(void *hw_ctx, O1W_BOOL on)
     O1_WIFI_ADAPTER *a = (O1_WIFI_ADAPTER *)hw_ctx;
     wlog_str("wdi_radio on="); wlog_hex(on ? 1u : 0u); wlog_str("\r\n"); wlog_flush();
     if (a && !on) {
+        __atomic_store_n(&a->wdi_abort_scan_tx, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&a->wdi_abort_scan, 1, __ATOMIC_RELEASE);
         if (a->state == O1WIFI_STATE_CONNECTED) {
             (void)wdi_worker_do_disconnect(a);
         }
     } else if (a && on) {
+        __atomic_store_n(&a->wdi_abort_scan_tx, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&a->wdi_abort_scan, 0, __ATOMIC_RELEASE);
+        if (!a->fw_ready || wdi_fw_is_dead(a)) {
+            if (a->fw_ready) pcie1_hard_reset_chip(a, "radio_on_heal");
+            (void)wfdma_bringup_with_retry(a, 2u);
+        }
     }
     return O1W_NDIS_STATUS_SUCCESS;
 }
-static O1W_NDIS_STATUS wdi_hw_set_power(void *hw_ctx, O1W_U32 d) { (void)hw_ctx; (void)d; return O1W_NDIS_STATUS_SUCCESS; }
+static O1W_NDIS_STATUS wdi_hw_set_power(void *hw_ctx, O1W_U32 d)
+{
+    O1_WIFI_ADAPTER *a = (O1_WIFI_ADAPTER *)hw_ctx;
+    if (a && d == 1u && a->fw_ready && wdi_fw_is_dead(a)) {
+        a->force_hard_reset = 1;
+    }
+    return O1W_NDIS_STATUS_SUCCESS;
+}
 static O1W_NDIS_STATUS wdi_hw_set_filter(void *hw_ctx, O1W_WDI_PORT_ID pid, O1W_U32 f)
 {
     O1_WIFI_ADAPTER *a = (O1_WIFI_ADAPTER *)hw_ctx;
@@ -6834,7 +7114,6 @@ static O1W_NDIS_STATUS wdi_hw_tx_8023(void *hw_ctx, O1W_WDI_PORT_ID pid, O1W_WDI
                         }
                     }
                     wlog_str("\r\n");
-                    if (wire_et == 0x888Eu) wlog_flush();
                 }
             }
         }
@@ -7029,7 +7308,7 @@ static O1W_NDIS_STATUS wdi_allocate_adapter(
     caps.max_rx_rate_kbps = 866700U;
     caps.num_tx_streams   = 2U;
     caps.num_rx_streams   = 2U;
-    caps.fw_version       = "MT6639-O1-WDI-1.0.2.8";
+    caps.fw_version       = "MT6639-O1-WDI-1.0.2.11";
 
     o1w_shim_init(&a->wdi_shim, &caps, &g_wdi_hw_ops, a);
     O1W_NDIS_STATUS st = o1w_shim_allocate_adapter(&a->wdi_shim, NdisMiniportHandle,
@@ -7062,12 +7341,13 @@ static void wdi_free_adapter(O1W_HANDLE AdapterCtx)
     if (!a) return;
     wlog_str("wdi_free enter\r\n"); wlog_flush();
     __atomic_store_n(&a->Paused, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&a->wdi_abort_scan_tx, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&a->wdi_abort_scan, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&a->StopFlag, 1, __ATOMIC_RELEASE);
     KeSetEvent(&a->WakeEvent, 0, 0);
     int th_done = 1;
     if (a->ThreadObj) {
-        LONGLONG th_to = -40000000LL; /* 4 s bounded wait — never hang Windows reboot/PnP! */
+        LONGLONG th_to = -40000000LL; /* 4 s bounded wait 鈥?never hang Windows reboot/PnP! */
         NTSTATUS ws = KeWaitForSingleObject(a->ThreadObj, 0, 0, 0, &th_to);
         if (ws != STATUS_SUCCESS) {
             th_done = 0;
@@ -7177,6 +7457,7 @@ static O1W_NDIS_STATUS wdi_oid_request(O1W_HANDLE ctx, O1W_NDIS_OID_REQUEST *req
                      (req->RequestType == O1W_NdisRequestSetInformation) ? req->DATA.SET_INFORMATION.InformationBufferLength :
                      req->DATA.QUERY_INFORMATION.InformationBufferLength;
     int abort_is_scan = 0;
+    uint32_t abort_tx_id = 0u;
     if (oid == O1W_OID_WDI_ABORT_TASK && ibuf && in_len > sizeof(O1W_WDI_MESSAGE_HEADER)) {
         O1W_WIRE_CANCEL_PARAMS abort_cp;
         if (o1w_tlv_decode_abort_task(ibuf + sizeof(O1W_WDI_MESSAGE_HEADER),
@@ -7184,12 +7465,16 @@ static O1W_NDIS_STATUS wdi_oid_request(O1W_HANDLE ctx, O1W_NDIS_OID_REQUEST *req
                                       &abort_cp) == O1W_NDIS_STATUS_SUCCESS &&
             abort_cp.OriginalTaskOID == O1W_OID_WDI_TASK_SCAN) {
             abort_is_scan = 1;
+            abort_tx_id = abort_cp.OriginalTransactionId;
         }
     }
     O1W_NDIS_STATUS st = o1w_shim_handle_oid(&a->wdi_shim, req);
     if (oid == O1W_OID_WDI_TASK_SCAN) {
-        __atomic_store_n(&a->wdi_abort_scan, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&a->wdi_abort_scan_tx, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&a->wdi_abort_scan, 0, __ATOMIC_RELEASE);
+        }
     } else if (oid == O1W_OID_WDI_ABORT_TASK && abort_is_scan) {
+        __atomic_store_n(&a->wdi_abort_scan_tx, abort_tx_id, __ATOMIC_RELEASE);
         __atomic_store_n(&a->wdi_abort_scan, 1, __ATOMIC_RELEASE);
     }
     if (g_wlog_len < sizeof(g_wlog) - 4096u) {
@@ -7254,7 +7539,7 @@ static const void * volatile g_o1wifi_reloc_anchor = (const void *)&wdi_unload;
 NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject, PUNICODE_STRING RegistryPath)
 {
     if (!g_o1wifi_reloc_anchor) return STATUS_UNSUCCESSFUL;
-    wlog_str("o1wifi_wdi DriverEntry 1.0.2.8 (violin)\r\n"); wlog_flush();
+    wlog_str("o1wifi_wdi DriverEntry 1.0.2.13 (violin)\r\n"); wlog_flush();
     O1W_NDIS_MINIPORT_DRIVER_CHARACTERISTICS mdrv;
     O1W_NDIS_MINIPORT_DRIVER_WDI_CHARACTERISTICS wdi;
     o1w_shim_fill_driver_characteristics(&mdrv, (void *)wdi_unload, (void *)wdi_oid_request,

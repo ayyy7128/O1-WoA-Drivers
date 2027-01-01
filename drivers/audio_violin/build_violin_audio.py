@@ -21,7 +21,12 @@ EXPORTS
 ExAllocatePool2
 ExFreePoolWithTag
 ExSetTimerResolution
+IoCreateDevice
+IoCreateSymbolicLink
 IoCreateSynchronizationEvent
+IoDeleteDevice
+IoDeleteSymbolicLink
+IofCompleteRequest
 KeAcquireSpinLockRaiseToDpc
 KeDelayExecutionThread
 KeInitializeEvent
@@ -30,7 +35,9 @@ KeInitializeSpinLock
 KeQueryPerformanceCounter
 KeReleaseMutex
 KeReleaseSpinLock
+KeRevertToUserGroupAffinityThread
 KeSetEvent
+KeSetSystemGroupAffinityThread
 KeStallExecutionProcessor
 KeWaitForSingleObject
 MmMapIoSpace
@@ -41,6 +48,8 @@ PsCreateSystemThread
 PsTerminateSystemThread
 RtlInitUnicodeString
 ZwClose
+ZwCreateFile
+ZwWriteFile
 """
 
 PORTCLS_DEF = """LIBRARY portcls.sys
@@ -64,6 +73,8 @@ CloseHandle
 GetLastError
 GetCommandLineW
 ExitProcess
+VirtualAlloc
+VirtualFree
 """
 
 

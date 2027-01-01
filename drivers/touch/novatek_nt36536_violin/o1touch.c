@@ -569,10 +569,13 @@ typedef struct _NVT_FW_IMAGE {
 
 typedef struct _NVT_THP_TRACKER {
     int32_t  base_fp[NVT_THP_MAX_CELLS]; /* per-cell baseline in Q4 fixed-point */
-    int16_t  sig_buf[NVT_THP_MAX_CELLS]; /* scratch oriented delta buffer */
+    int16_t  sig_buf[NVT_THP_MAX_CELLS]; /* scratch positive delta buffer */
     uint16_t cal_frames;
+    uint16_t palm_reject_frames;
     int32_t  last_peak;
     int32_t  last_sign;
+    uint32_t palm_drops;
+    uint32_t lid_drops;
     uint8_t  prev_valid[GTP_SLOTS];
     uint16_t prev_x[GTP_SLOTS];
     uint16_t prev_y[GTP_SLOTS];
@@ -773,10 +776,12 @@ static int o1_nvt_thp_checksum_ok(const uint8_t *thp, uint32_t frame_len)
 /*
  * Novatek THP 互容矩阵多点解码器（violin 60x40 int16 原始帧，纯整数运算，无浮点/SIMD）：
  *   - 前 8 帧建立每格 Q4 静态基线（空屏噪声实测仅 ±6~30）
- *   - 自动判定峰谷极性（正/负电容变化均支持），抑制反极性旁瓣
- *   - 强制多格手指聚类（3x3 至少 2 格 >=35 且总和 >=180），彻底杜绝单格毛刺
+ *   - 锁定实测正极性（d > 0，实机手指 pk=160~650），禁止负向基线回落被反转成永久鬼触，
+ *     并在检测到负偏移时加速基线自愈
+ *   - 大面积手掌/保护套/数据线抗误触拒绝（总激活格 >140、负向共模干扰 >100、5x5 饱和团块或候选峰 >12）
+ *   - 强制多格手指聚类（按下需 3x3 至少 3 格 >=45 且总和 >=280），抑制数据线轻碰与边角毛刺
  *   - 原生翻转 Y 轴（row 0 在底部 -> 屏幕底部），5x5 加权质心 + 最近邻追踪 + 轻度 EMA 平滑
- * 返回：1 = 已生成有效帧（含抬起空帧，用于通知 HID 释放），0 = 仍在校准/空闲/尺寸无效
+ * 返回：1 = 已生成有效帧（含抬起空帧，用于通知 HID 释放），0 = 仍在校准/空闲/被防误触丢弃
  */
 static int o1_nvt_thp_decode(NVT_THP_TRACKER *tr, const uint8_t *mat_bytes,
                              uint32_t ncol, uint32_t nrow, GTP_FRAME *out)
@@ -795,8 +800,11 @@ static int o1_nvt_thp_decode(NVT_THP_TRACKER *tr, const uint8_t *mat_bytes,
         return 0;
     }
 
-    int32_t max_abs = 0;
-    int32_t dom_sign = 1;
+    const int32_t kCellThresh = 45;
+    int32_t max_pos = 0;
+    int32_t min_neg = 0;
+    uint32_t pos_cells = 0u;
+    uint32_t neg_cells = 0u;
     int any_prev = 0;
     for (unsigned s = 0; s < GTP_SLOTS; ++s) {
         if (tr->prev_valid[s]) { any_prev = 1; break; }
@@ -804,25 +812,26 @@ static int o1_nvt_thp_decode(NVT_THP_TRACKER *tr, const uint8_t *mat_bytes,
     for (uint32_t i = 0; i < cells; ++i) {
         int16_t v = (int16_t)(uint16_t)(mat_bytes[i * 2u] | ((uint16_t)mat_bytes[i * 2u + 1u] << 8));
         int32_t d = (int32_t)v - (tr->base_fp[i] >> 4);
-        int32_t ad = (d >= 0) ? d : -d;
-        if (ad > max_abs) {
-            max_abs = ad;
-            dom_sign = (d >= 0) ? 1 : -1;
-        }
+        if (d > max_pos) max_pos = d;
+        if (d < min_neg) min_neg = d;
+        if (d >= kCellThresh) pos_cells++;
+        else if (d <= -kCellThresh) neg_cells++;
         if (d > 32767) d = 32767;
         else if (d < -32768) d = -32768;
         tr->sig_buf[i] = (int16_t)d;
     }
-    tr->last_peak = max_abs;
-    tr->last_sign = dom_sign;
+    tr->last_peak = max_pos;
+    tr->last_sign = (max_pos >= -min_neg) ? 1 : -1;
 
-    const int32_t kPeakThresh = any_prev ? 75 : 105;
-    const int32_t kCellThresh = 35;
-    if (max_abs < kPeakThresh) {
-        /* 无触控：缓慢跟踪温漂（每帧 1/16 EMA），并清旧槽位让 HID 发抬起帧 */
+    const int32_t kPeakThresh = any_prev ? 95 : 140;
+    if (max_pos < kPeakThresh) {
+        /* 无有效正向触控：缓慢跟踪正向温漂，若存在负向基线残留（合盖/压屏/线缆抬起后）则 4x 加速自愈 */
         for (uint32_t i = 0; i < cells; ++i) {
-            tr->base_fp[i] += (int32_t)tr->sig_buf[i];
+            int32_t d = (int32_t)tr->sig_buf[i];
+            if (d < -40) tr->base_fp[i] += (d * 4);
+            else         tr->base_fp[i] += d;
         }
+        tr->palm_reject_frames = 0u;
         if (any_prev) {
             o1_memzero(tr->prev_valid, sizeof(tr->prev_valid));
             return 1;
@@ -830,16 +839,37 @@ static int o1_nvt_thp_decode(NVT_THP_TRACKER *tr, const uint8_t *mat_bytes,
         return 0;
     }
 
-    /* 统一极性为正值，过滤反极性旁瓣 */
+    /* 大面积压屏 / 保护套 / 掌压 / 强线缆共模干扰直接拒绝，避免满屏乱跳 */
+    if (pos_cells > 140u || neg_cells > 100u) {
+        tr->palm_drops++;
+        if (tr->palm_reject_frames < 0xFFFFu) tr->palm_reject_frames++;
+        /* 若负向共模持续存在，缓慢修正负偏格防止锁死 */
+        if (tr->palm_reject_frames >= 60u) {
+            for (uint32_t i = 0; i < cells; ++i) {
+                int32_t d = (int32_t)tr->sig_buf[i];
+                if (d < -30) tr->base_fp[i] += (d * 2);
+            }
+        }
+        if (any_prev) {
+            o1_memzero(tr->prev_valid, sizeof(tr->prev_valid));
+            return 1;
+        }
+        return 0;
+    }
+    tr->palm_reject_frames = 0u;
+
+    /* 仅保留正极性信号（实机 violin 手指恒为 +1），彻底屏蔽负向反极性旁瓣与基线回弹 */
     for (uint32_t i = 0; i < cells; ++i) {
-        int32_t s = (int32_t)tr->sig_buf[i] * dom_sign;
+        int32_t s = (int32_t)tr->sig_buf[i];
         tr->sig_buf[i] = (s > 0) ? (int16_t)s : 0;
     }
 
-    /* 1. 收集局部极大值候选（8 邻域），且要求 3x3 至少 2 格有效（过滤孤立单格毛刺） */
+    /* 1. 收集局部极大值候选（8 邻域），按下要求 3x3 至少 3 格 >=45 且总和 >=280，并剔除 5x5 大面积掌压团块 */
     typedef struct { uint32_t r, c; int32_t v; } THP_PEAK;
     THP_PEAK cand[32];
     uint32_t ncand = 0u;
+    const uint32_t kMinNbCnt = any_prev ? 2u : 3u;
+    const int32_t  kMinNbSum = any_prev ? 200 : 280;
     for (uint32_t r = 0; r < nrow; ++r) {
         for (uint32_t c = 0; c < ncol; ++c) {
             int32_t v = tr->sig_buf[r * ncol + c];
@@ -862,7 +892,19 @@ static int o1_nvt_thp_decode(NVT_THP_TRACKER *tr, const uint8_t *mat_bytes,
                     }
                 }
             }
-            if (!is_max || nb_cnt < 2u || nb_sum < 180) continue;
+            if (!is_max || nb_cnt < kMinNbCnt || nb_sum < kMinNbSum) continue;
+            /* 5x5 饱和度检测：单峰周围 >=22 格 >=80 属于掌压/按压面，直接丢弃 */
+            uint32_t sat5 = 0u;
+            for (int dr = -2; dr <= 2; ++dr) {
+                int nr = (int)r + dr;
+                if (nr < 0 || nr >= (int)nrow) continue;
+                for (int dc = -2; dc <= 2; ++dc) {
+                    int nc = (int)c + dc;
+                    if (nc < 0 || nc >= (int)ncol) continue;
+                    if (tr->sig_buf[(uint32_t)nr * ncol + (uint32_t)nc] >= 80) sat5++;
+                }
+            }
+            if (sat5 >= 22u) { tr->palm_drops++; continue; }
             if (ncand < 32u) {
                 cand[ncand].r = r; cand[ncand].c = c; cand[ncand].v = v;
                 ncand++;
@@ -873,7 +915,8 @@ static int o1_nvt_thp_decode(NVT_THP_TRACKER *tr, const uint8_t *mat_bytes,
             }
         }
     }
-    if (ncand == 0u) {
+    if (ncand == 0u || ncand > 12u) {
+        if (ncand > 12u) tr->palm_drops++;
         if (any_prev) {
             o1_memzero(tr->prev_valid, sizeof(tr->prev_valid));
             return 1;
@@ -2160,6 +2203,17 @@ static int o1_nvt_hw_setup(O1_TOUCH_EXT *ext, uint64_t in_hz, uint32_t *out_baud
     return -1;
 }
 
+/* 读取 LPIS GPIO0 (0xE000C000 + 0x50) 霍尔状态：GPIO_004 合盖低有效，GPIO_010 背面翻折低有效 */
+static int o1_hall_is_lid_closed(O1_TOUCH_EXT *ext)
+{
+    if (!ext || !ext->Gpio2MapBase) return 0;
+    uint32_t v = *(const volatile uint32_t *)((const UCHAR *)ext->Gpio2MapBase + DW_GPIO_EXT);
+    __asm__ volatile("dmb ld" ::: "memory");
+    int lid_low   = (((v >> 4u)  & 1u) == 0u);
+    int table_low = (((v >> 10u) & 1u) == 0u);
+    return (lid_low && !table_low) ? 1 : 0;
+}
+
 static void o1_touch_worker(PVOID ctx)
 {
     O1_TOUCH_EXT *ext = (O1_TOUCH_EXT *)ctx;
@@ -2352,11 +2406,41 @@ static void o1_touch_worker(PVOID ctx)
     uint32_t irq_edge_cnt = 0;
     uint32_t irq_low_cnt = 0;
     int tried_op2 = 0;
+    int prev_lid_closed = 0;
     unsigned empty_reads = 0;
     while (!__atomic_load_n(&ext->StopFlag, __ATOMIC_ACQUIRE)) {
         int need_recover = 0;
         const char *why = NULL;
         uint64_t now = o1_now_ms(ext);
+
+        /* 磁吸合盖实时屏蔽：合盖瞬间释放所有触点并暂停解码，开盖后重新校准基线 */
+        int lid_closed = o1_hall_is_lid_closed(ext);
+        if (lid_closed) {
+            if (!prev_lid_closed) {
+                prev_lid_closed = 1;
+                ext->Gtp->thp.lid_drops++;
+                o1_memzero(ext->Gtp->thp.prev_valid, sizeof(ext->Gtp->thp.prev_valid));
+                GTP_FRAME empty_f;
+                o1_memzero(&empty_f, sizeof(empty_f));
+                uint8_t rep[O1_HID_INPUT_REPORT_BYTES];
+                if (o1_build_hid_touch_report(&ext->Filter, &empty_f, o1_scan_time_100us(ext), rep)) {
+                    o1_deliver_report(ext, rep);
+                }
+                o1_log_str(ext, "HALL_LID_SUPPRESS=1\r\n");
+                o1_log_flush(ext);
+                ext->LogLen = 0;
+            }
+            o1_sleep_ms(10);
+            continue;
+        } else if (prev_lid_closed) {
+            prev_lid_closed = 0;
+            ext->Gtp->thp.cal_frames = 0u;
+            ext->Gtp->thp.palm_reject_frames = 0u;
+            o1_memzero(ext->Gtp->thp.prev_valid, sizeof(ext->Gtp->thp.prev_valid));
+            o1_log_str(ext, "HALL_LID_SUPPRESS=0 recal\r\n");
+            o1_log_flush(ext);
+            ext->LogLen = 0;
+        }
 
         int irq_ev = o1_gpio2_irq_pending(ext);
         int force_probe = (!irq_ev && logged_thp < 2u && now >= loop_start_ms + 4000ULL && last_thp_log_ms + 2000ULL <= now);
@@ -2484,6 +2568,8 @@ static void o1_touch_worker(PVOID ctx)
             o1_log_str(ext, " edge="); o1_log_dec(ext, (int64_t)irq_edge_cnt);
             o1_log_str(ext, " low="); o1_log_dec(ext, (int64_t)irq_low_cnt);
             o1_log_str(ext, " crc_bad="); o1_log_dec(ext, (int64_t)ext->Gtp->chk_bad);
+            o1_log_str(ext, " palm="); o1_log_dec(ext, (int64_t)ext->Gtp->thp.palm_drops);
+            o1_log_str(ext, " lid="); o1_log_dec(ext, (int64_t)ext->Gtp->thp.lid_drops);
             o1_log_str(ext, " rst="); o1_log_hex(ext, ext->Gtp->last_rst_st, 2);
             o1_log_str(ext, " last_active_ms="); o1_log_dec(ext, (int64_t)last_active_ms);
             o1_log_str(ext, "\r\n");

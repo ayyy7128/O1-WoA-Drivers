@@ -13,7 +13,7 @@ Class       = Battery
 ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
 Provider    = %ManufacturerName%
 CatalogFile = o1batt.cat
-DriverVer   = 12/29/2026,1.0.0.12
+DriverVer   = 01/01/2027,1.0.0.31
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -50,5 +50,5 @@ ServiceBinary  = %12%\o1batt.sys
 [Strings]
 ManufacturerName   = "Xiaomi XRING O1 WOA Project"
 DiskName           = "XRING O1 Battery & PD Driver Disk"
-O1Batt.DeviceDesc  = "Xiaomi XRING O1 Battery & USB-C PD Controller"
+O1Batt.DeviceDesc  = "Xiaomi Pad 7S Pro (violin) Battery & USB-C PD Controller"
 O1Batt.ServiceDesc = "Xiaomi XRING O1 Battery & Fast-Charge Service"

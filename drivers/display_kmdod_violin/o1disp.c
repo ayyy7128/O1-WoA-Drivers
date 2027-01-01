@@ -184,7 +184,12 @@ typedef struct _INTERFACE {
 #define D3DKMDT_VPPS_IDENTITY       1U
 #define D3DKMDT_VPPS_UNPINNED       254U
 #define D3DKMDT_VPPR_IDENTITY       1U
+#define D3DKMDT_VPPR_ROTATE90       2U
+#define D3DKMDT_VPPR_ROTATE180      3U
+#define D3DKMDT_VPPR_ROTATE270      4U
+#define D3DKMDT_VPPR_MAX_VALID      16U
 #define D3DKMDT_VPPR_UNPINNED       254U
+#define D3DKMDT_ROTATION_SUPPORT_ALL 0x1FU /* Identity|Rotate90|Rotate180|Rotate270|Offset0 (exact BasicDisplay.sys ABI) */
 
 #define D3DKMDT_EPT_VIDPNSOURCE     1U
 #define D3DKMDT_EPT_VIDPNTARGET     2U
@@ -1081,6 +1086,112 @@ static void o1d_blit_rect_10bit_to_x8r8g8b8(
     }
 }
 
+static uint32_t o1d_normalize_rotation(uint32_t rot) {
+    if (rot >= D3DKMDT_VPPR_IDENTITY && rot <= D3DKMDT_VPPR_MAX_VALID) {
+        uint32_t content = (rot - 1U) & 3U;
+        uint32_t offset  = (rot - 1U) >> 2;
+        return ((content + offset) & 3U) + 1U;
+    }
+    return D3DKMDT_VPPR_IDENTITY;
+}
+
+static inline uint32_t o1d_convert_hdr10_px(uint32_t p, int is_argb10) {
+    if (is_argb10) {
+        uint32_t r = (p >> 22) & 0xFFu;
+        uint32_t g = (p >> 12) & 0xFFu;
+        uint32_t b = (p >> 2)  & 0xFFu;
+        return 0xFF000000U | (r << 16) | (g << 8) | b;
+    } else {
+        uint32_t r = (p >> 2)  & 0xFFu;
+        uint32_t g = (p >> 12) & 0xFFu;
+        uint32_t b = (p >> 22) & 0xFFu;
+        return 0xFF000000U | (r << 16) | (g << 8) | b;
+    }
+}
+
+/*
+ * Cache-friendly 16x16 tiled rotated blit from source (src_w x src_h) into
+ * physical framebuffer (fb_w x fb_h, pitch dst_pitch), 0 SIMD/FP.
+ *
+ * WDDM KMDOD convention (d3dkmdt.h / BDD bltfuncs.cxx):
+ *   - IDENTITY  (1): (sx, sy) -> (sx,                sy)
+ *   - ROTATE90  (2): (sx, sy) -> (fb_w - 1 - sy,     sx)             [90 deg CW]
+ *   - ROTATE180 (3): (sx, sy) -> (fb_w - 1 - sx,     fb_h - 1 - sy)  [180 deg]
+ *   - ROTATE270 (4): (sx, sy) -> (sy,                fb_h - 1 - sx)  [270 deg CW / 90 deg CCW]
+ */
+static void o1d_blit_rect_rotated_32bpp(
+    uint8_t *dst_fb, uint32_t dst_pitch, uint32_t fb_w, uint32_t fb_h,
+    const uint8_t *src_buf, int32_t src_pitch, uint32_t src_w, uint32_t src_h,
+    int32_t left, int32_t top, int32_t right, int32_t bottom,
+    uint32_t rotation, uint32_t src_fmt)
+{
+    uint32_t rot = o1d_normalize_rotation(rotation);
+    int is_hdr10 = (src_fmt == D3DDDIFMT_A2B10G10R10 || src_fmt == D3DDDIFMT_A2R10G10B10);
+    int is_argb10 = (src_fmt == D3DDDIFMT_A2R10G10B10);
+
+    if (rot == D3DKMDT_VPPR_IDENTITY) {
+        if (is_hdr10) {
+            o1d_blit_rect_10bit_to_x8r8g8b8(dst_fb, dst_pitch, fb_w, fb_h, src_buf, src_pitch,
+                                            left, top, right, bottom, src_fmt);
+        } else {
+            o1d_blit_rect_32bpp(dst_fb, dst_pitch, fb_w, fb_h, src_buf, src_pitch,
+                                left, top, right, bottom, 0, 0);
+        }
+        return;
+    }
+
+    if (!dst_fb || !src_buf || dst_pitch == 0u || src_pitch == 0 || fb_w == 0u || fb_h == 0u) return;
+
+    /* Clamp source rect to both source dimensions and rotated physical FB bounds */
+    uint32_t max_sx = (rot == D3DKMDT_VPPR_ROTATE180) ? fb_w : fb_h;
+    uint32_t max_sy = (rot == D3DKMDT_VPPR_ROTATE180) ? fb_h : fb_w;
+    if (src_w > 0u && src_w < max_sx) max_sx = src_w;
+    if (src_h > 0u && src_h < max_sy) max_sy = src_h;
+
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > (int32_t)max_sx) right = (int32_t)max_sx;
+    if (bottom > (int32_t)max_sy) bottom = (int32_t)max_sy;
+    if (left >= right || top >= bottom) return;
+
+    const int32_t TILE = 16;
+    for (int32_t ty = top; ty < bottom; ty += TILE) {
+        int32_t ty_end = (ty + TILE < bottom) ? (ty + TILE) : bottom;
+        for (int32_t tx = left; tx < right; tx += TILE) {
+            int32_t tx_end = (tx + TILE < right) ? (tx + TILE) : right;
+            for (int32_t sy = ty; sy < ty_end; ++sy) {
+                const uint32_t *srow = (const uint32_t *)(src_buf + (intptr_t)sy * (intptr_t)src_pitch);
+                if (rot == D3DKMDT_VPPR_ROTATE180) {
+                    uint32_t dy = (fb_h - 1u) - (uint32_t)sy;
+                    uint32_t *drow = (uint32_t *)(dst_fb + (size_t)dy * (size_t)dst_pitch);
+                    for (int32_t sx = tx; sx < tx_end; ++sx) {
+                        uint32_t px = srow[sx];
+                        if (is_hdr10) px = o1d_convert_hdr10_px(px, is_argb10);
+                        drow[(fb_w - 1u) - (uint32_t)sx] = px;
+                    }
+                } else if (rot == D3DKMDT_VPPR_ROTATE90) {
+                    uint32_t dx = (fb_w - 1u) - (uint32_t)sy;
+                    uint8_t *dcol = dst_fb + (size_t)dx * 4u;
+                    for (int32_t sx = tx; sx < tx_end; ++sx) {
+                        uint32_t px = srow[sx];
+                        if (is_hdr10) px = o1d_convert_hdr10_px(px, is_argb10);
+                        *(uint32_t *)(dcol + (size_t)(uint32_t)sx * (size_t)dst_pitch) = px;
+                    }
+                } else { /* D3DKMDT_VPPR_ROTATE270 */
+                    uint32_t dx = (uint32_t)sy;
+                    uint8_t *dcol = dst_fb + (size_t)dx * 4u;
+                    for (int32_t sx = tx; sx < tx_end; ++sx) {
+                        uint32_t px = srow[sx];
+                        if (is_hdr10) px = o1d_convert_hdr10_px(px, is_argb10);
+                        uint32_t dy = (fb_h - 1u) - (uint32_t)sx;
+                        *(uint32_t *)(dcol + (size_t)dy * (size_t)dst_pitch) = px;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* =========================================================================
  * Windows Kernel Imports & Implementation (Excluded under O1DISP_HOST_TEST)
  * ========================================================================= */
@@ -1135,6 +1246,9 @@ typedef struct _O1DISP_ADAPTER {
     UCHAR              BrightnessPct;
     ULONG              BrightnessMillinits;
     ULONG              ActivePixelFormat;
+    ULONG              ActiveRotation;
+    ULONG              ActiveSrcWidth;
+    ULONG              ActiveSrcHeight;
     uint16_t           CurrentKtzBl;
     uint8_t            BlI2c3Ok;
     uint8_t            BlI2c11Ok;
@@ -1674,9 +1788,10 @@ static NTSTATUS o1d_AddDevice(PVOID PhysicalDeviceObject, PVOID *MiniportDeviceC
     a->BrightnessPct = 50U;
     a->BrightnessMillinits = O1_NITS_DEFAULT_MILLI;
     a->ActivePixelFormat = D3DDDIFMT_A8R8G8B8;
+    a->ActiveRotation    = D3DKMDT_VPPR_IDENTITY;
     KeInitializeEvent(a->BlMutex, 1 /* SynchronizationEvent */, 1 /* Signaled */);
     o1d_build_edid_256(a->Edid);
-    o1d_log_str(a, "=== o1disp v1.0.0.11 violin (Pad 7S Pro LCD Video 120Hz/60Hz + Dual KTZ8866A ExpCal) ===\r\n");
+    o1d_log_str(a, "=== o1disp v1.0.0.13 violin (Pad 7S Pro LCD Video 120Hz/60Hz + Rotation 0/90/180/270 + Dual KTZ8866A) ===\r\n");
     o1d_log_flush(a);
     *MiniportDeviceContext = a;
     return STATUS_SUCCESS;
@@ -2003,16 +2118,19 @@ static NTSTATUS o1d_RecommendFunctionalVidPn(PVOID Context, const DXGKARG_RECOMM
     return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
 
-static NTSTATUS o1d_fill_source_modes(O1DISP_ADAPTER *a, HANDLE hSet, const DXGK_VIDPNSOURCEMODESET_INTERFACE *pIf) {
+static NTSTATUS o1d_add_one_source_mode(
+    HANDLE hSet, const DXGK_VIDPNSOURCEMODESET_INTERFACE *pIf,
+    ULONG w, ULONG h, ULONG stride)
+{
     D3DKMDT_VIDPN_SOURCE_MODE *pMode = NULL;
     NTSTATUS st = pIf->pfnCreateNewModeInfo(hSet, &pMode);
     if (!NT_SUCCESS(st) || !pMode) return st;
     pMode->Type = D3DKMDT_RMT_GRAPHICS;
-    pMode->PrimSurfSize.cx = a->DispInfo.Width;
-    pMode->PrimSurfSize.cy = a->DispInfo.Height;
-    pMode->VisibleRegionSize.cx = a->DispInfo.Width;
-    pMode->VisibleRegionSize.cy = a->DispInfo.Height;
-    pMode->Stride = a->DispInfo.Pitch;
+    pMode->PrimSurfSize.cx = w;
+    pMode->PrimSurfSize.cy = h;
+    pMode->VisibleRegionSize.cx = w;
+    pMode->VisibleRegionSize.cy = h;
+    pMode->Stride = stride;
     pMode->PixelFormat = D3DDDIFMT_A8R8G8B8;
     pMode->ColorBasis = D3DKMDT_CB_SRGB;
     pMode->PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -2020,6 +2138,18 @@ static NTSTATUS o1d_fill_source_modes(O1DISP_ADAPTER *a, HANDLE hSet, const DXGK
     if (!NT_SUCCESS(st)) {
         (void)pIf->pfnReleaseModeInfo(hSet, pMode);
         if (st != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) return st;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS o1d_fill_source_modes(O1DISP_ADAPTER *a, HANDLE hSet, const DXGK_VIDPNSOURCEMODESET_INTERFACE *pIf) {
+    /* Landscape mode (3200x2136) for Identity / Rotate180 */
+    NTSTATUS st = o1d_add_one_source_mode(hSet, pIf, a->DispInfo.Width, a->DispInfo.Height, a->DispInfo.Pitch);
+    if (!NT_SUCCESS(st)) return st;
+    /* Portrait mode (2136x3200) for Rotate90 / Rotate270 */
+    if (a->DispInfo.Width != a->DispInfo.Height) {
+        st = o1d_add_one_source_mode(hSet, pIf, a->DispInfo.Height, a->DispInfo.Width, a->DispInfo.Height * 4U);
+        if (!NT_SUCCESS(st)) return st;
     }
     return STATUS_SUCCESS;
 }
@@ -2116,6 +2246,7 @@ static NTSTATUS o1d_EnumVidPnCofuncModality(PVOID Context, const DXGKARG_ENUMVID
         D3DKMDT_VIDPN_PRESENT_PATH modPath;
         o1d_memcpy(&modPath, pPath, sizeof(modPath));
         int needUpd = 0;
+        NTSTATUS updSt = 1;
         if (!(pArg->EnumPivotType == D3DKMDT_EPT_SCALING &&
               pArg->PivotSourceId == srcId && pArg->PivotTargetId == tgtId)) {
             if (modPath.ContentTransformationScaling == D3DKMDT_VPPS_UNPINNED) {
@@ -2126,12 +2257,22 @@ static NTSTATUS o1d_EnumVidPnCofuncModality(PVOID Context, const DXGKARG_ENUMVID
         if (!(pArg->EnumPivotType == D3DKMDT_EPT_ROTATION &&
               pArg->PivotSourceId == srcId && pArg->PivotTargetId == tgtId)) {
             if (modPath.ContentTransformationRotation == D3DKMDT_VPPR_UNPINNED) {
-                modPath.RotationSupport = (modPath.RotationSupport & ~0x0FU) | 0x11U; /* Identity | Offset0 */
+                modPath.RotationSupport = (modPath.RotationSupport & ~0xFFU) | D3DKMDT_ROTATION_SUPPORT_ALL;
                 needUpd = 1;
             }
         }
         if (needUpd) {
-            (void)pTopIf->pfnUpdatePathSupportInfo(hTop, &modPath);
+            updSt = pTopIf->pfnUpdatePathSupportInfo(hTop, &modPath);
+        }
+        if (a->CofuncCount < 16U) {
+            a->CofuncCount++;
+            o1d_log_str(a, "Cofunc piv="); o1d_log_dec(a, pArg->EnumPivotType);
+            o1d_log_str(a, " sc="); o1d_log_dec(a, pPath->ContentTransformationScaling);
+            o1d_log_str(a, " rt="); o1d_log_dec(a, pPath->ContentTransformationRotation);
+            o1d_log_str(a, " rs=0x"); o1d_log_hex(a, modPath.RotationSupport, 2);
+            o1d_log_str(a, " u=0x"); o1d_log_hex(a, (uint32_t)updSt, 8);
+            o1d_log_str(a, "\r\n");
+            o1d_log_flush(a);
         }
 
         const D3DKMDT_VIDPN_PRESENT_PATH *pNext = NULL;
@@ -2157,6 +2298,9 @@ static NTSTATUS o1d_CommitVidPn(PVOID Context, const DXGKARG_COMMITVIDPN *pArg) 
     if (pArg->Flags & 0x2U) return STATUS_SUCCESS;
 
     uint32_t committed_fmt = a->ActivePixelFormat;
+    uint32_t committed_rot = a->ActiveRotation ? a->ActiveRotation : D3DKMDT_VPPR_IDENTITY;
+    uint32_t committed_w   = a->DispInfo.Width;
+    uint32_t committed_h   = a->DispInfo.Height;
     if (pArg->hFunctionalVidPn && a->DxgkIf.DxgkCbQueryVidPnInterface) {
         const DXGK_VIDPN_INTERFACE *pVidPnIf = NULL;
         if (NT_SUCCESS(a->DxgkIf.DxgkCbQueryVidPnInterface(pArg->hFunctionalVidPn, 1U, &pVidPnIf)) && pVidPnIf) {
@@ -2166,17 +2310,34 @@ static NTSTATUS o1d_CommitVidPn(PVOID Context, const DXGKARG_COMMITVIDPN *pArg) 
                 const D3DKMDT_VIDPN_SOURCE_MODE *pSrcMode = NULL;
                 if (NT_SUCCESS(pSrcIf->pfnAcquirePinnedModeInfo(hSrcSet, &pSrcMode)) && pSrcMode) {
                     committed_fmt = pSrcMode->PixelFormat;
+                    committed_w   = pSrcMode->PrimSurfSize.cx;
+                    committed_h   = pSrcMode->PrimSurfSize.cy;
                     (void)pSrcIf->pfnReleaseModeInfo(hSrcSet, pSrcMode);
                 }
                 (void)pVidPnIf->pfnReleaseSourceModeSet(pArg->hFunctionalVidPn, hSrcSet);
             }
+            HANDLE hTop = NULL;
+            const DXGK_VIDPNTOPOLOGY_INTERFACE *pTopIf = NULL;
+            if (NT_SUCCESS(pVidPnIf->pfnGetTopology(pArg->hFunctionalVidPn, &hTop, &pTopIf)) && hTop && pTopIf) {
+                const D3DKMDT_VIDPN_PRESENT_PATH *pPath = NULL;
+                if (NT_SUCCESS(pTopIf->pfnAcquireFirstPathInfo(hTop, &pPath)) && pPath) {
+                    committed_rot = o1d_normalize_rotation(pPath->ContentTransformationRotation);
+                    (void)pTopIf->pfnReleasePathInfo(hTop, pPath);
+                }
+            }
         }
     }
     a->ActivePixelFormat = committed_fmt;
+    a->ActiveRotation    = committed_rot;
+    a->ActiveSrcWidth    = committed_w;
+    a->ActiveSrcHeight   = committed_h;
     a->CommitCount++;
-    if (a->CommitCount <= 4U) {
+    if (a->CommitCount <= 8U) {
         o1d_log_str(a, "CommitVidPn #"); o1d_log_dec(a, a->CommitCount);
         o1d_log_str(a, " fmt="); o1d_log_dec(a, committed_fmt);
+        o1d_log_str(a, " rot="); o1d_log_dec(a, committed_rot);
+        o1d_log_str(a, " src="); o1d_log_dec(a, committed_w);
+        o1d_log_str(a, "x"); o1d_log_dec(a, committed_h);
         o1d_log_str(a, "\r\n");
         o1d_log_flush(a);
     }
@@ -2185,7 +2346,19 @@ static NTSTATUS o1d_CommitVidPn(PVOID Context, const DXGKARG_COMMITVIDPN *pArg) 
 }
 
 static NTSTATUS o1d_UpdateActiveVidPnPresentPath(PVOID Context, const PVOID pArg) {
-    (void)Context; (void)pArg;
+    O1DISP_ADAPTER *a = (O1DISP_ADAPTER *)Context;
+    if (a && pArg) {
+        const D3DKMDT_VIDPN_PRESENT_PATH *pPath = (const D3DKMDT_VIDPN_PRESENT_PATH *)pArg;
+        uint32_t rot = o1d_normalize_rotation(pPath->ContentTransformationRotation);
+        a->ActiveRotation = rot;
+        if (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) {
+            a->ActiveSrcWidth  = a->DispInfo.Height;
+            a->ActiveSrcHeight = a->DispInfo.Width;
+        } else {
+            a->ActiveSrcWidth  = a->DispInfo.Width;
+            a->ActiveSrcHeight = a->DispInfo.Height;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2244,7 +2417,7 @@ static NTSTATUS o1d_ControlInterrupt(PVOID Context, ULONG InterruptType, BOOLEAN
 static NTSTATUS o1d_QueryVidPnHWCapability(PVOID Context, DXGKARG_QUERYVIDPNHWCAPABILITY *pCap) {
     (void)Context;
     if (!pCap) return STATUS_INVALID_PARAMETER;
-    pCap->Capabilities = (pCap->Capabilities & ~0x3FU) | 0x09U;
+    pCap->Capabilities = (pCap->Capabilities & ~0x3FU) | 0x09U; /* DriverRotation (bit0) | DriverColorConvert (bit3) */
     return STATUS_SUCCESS;
 }
 
@@ -2257,29 +2430,24 @@ static NTSTATUS o1d_PresentDisplayOnly(PVOID Context, const DXGKARG_PRESENT_DISP
     const uint8_t *src = (const uint8_t *)pPres->pSource;
     uint32_t w = a->DispInfo.Width;
     uint32_t h = a->DispInfo.Height;
-    int is_hdr10 = (a->ActivePixelFormat == D3DDDIFMT_A2B10G10R10 ||
-                    a->ActivePixelFormat == D3DDDIFMT_A2R10G10B10);
+    uint32_t rot = o1d_normalize_rotation(a->ActiveRotation);
+    uint32_t sw = a->ActiveSrcWidth ? a->ActiveSrcWidth
+                  : ((rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) ? h : w);
+    uint32_t sh = a->ActiveSrcHeight ? a->ActiveSrcHeight
+                  : ((rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) ? w : h);
 
     for (ULONG i = 0; i < pPres->NumMoves; ++i) {
         const RECT *r = &pPres->pMoves[i].DestRect;
-        if (is_hdr10) {
-            o1d_blit_rect_10bit_to_x8r8g8b8(a->FbVa, a->DispInfo.Pitch, w, h, src, pPres->Pitch,
-                                            r->left, r->top, r->right, r->bottom, a->ActivePixelFormat);
-        } else {
-            o1d_blit_rect_32bpp(a->FbVa, a->DispInfo.Pitch, w, h, src, pPres->Pitch,
-                                r->left, r->top, r->right, r->bottom, 0, 0);
-        }
+        o1d_blit_rect_rotated_32bpp(a->FbVa, a->DispInfo.Pitch, w, h, src, pPres->Pitch,
+                                    sw, sh, r->left, r->top, r->right, r->bottom,
+                                    rot, a->ActivePixelFormat);
     }
 
     for (ULONG i = 0; i < pPres->NumDirtyRects; ++i) {
         const RECT *r = &pPres->pDirtyRect[i];
-        if (is_hdr10) {
-            o1d_blit_rect_10bit_to_x8r8g8b8(a->FbVa, a->DispInfo.Pitch, w, h, src, pPres->Pitch,
-                                            r->left, r->top, r->right, r->bottom, a->ActivePixelFormat);
-        } else {
-            o1d_blit_rect_32bpp(a->FbVa, a->DispInfo.Pitch, w, h, src, pPres->Pitch,
-                                r->left, r->top, r->right, r->bottom, 0, 0);
-        }
+        o1d_blit_rect_rotated_32bpp(a->FbVa, a->DispInfo.Pitch, w, h, src, pPres->Pitch,
+                                    sw, sh, r->left, r->top, r->right, r->bottom,
+                                    rot, a->ActivePixelFormat);
     }
 
     o1d_dpu_kick_flush(a);
@@ -2399,7 +2567,10 @@ static NTSTATUS o1d_register_kmdod(PVOID DriverObject, PUNICODE_STRING RegistryP
     return pfnInit(DriverObject, RegistryPath, InitData);
 }
 
+static const void * volatile g_o1d_reloc_anchor = (const void *)g_o1_modes;
+
 NTSTATUS DriverEntry(PVOID DriverObject, PUNICODE_STRING RegistryPath) {
+    if (!g_o1d_reloc_anchor) return STATUS_UNSUCCESSFUL;
     KMDDOD_INITIALIZATION_DATA init;
     o1d_memzero(&init, sizeof(init));
     init.Version                                        = DXGKDDI_INTERFACE_VERSION_WDDM3_2;
